@@ -36,7 +36,7 @@ impl HttpMiddleware for RequestOptions {
         Box::pin(async move {
             if let Some(name) = self.session_header {
                 let name = reqwest::header::HeaderName::from_bytes(name.as_bytes())
-                    .map_err(rig_core::http_client::Error::instance)?;
+                    .map_err(rig_core::http_client::Error::permanent)?;
                 headers.insert(
                     name,
                     reqwest::header::HeaderValue::from_static(self.session),
@@ -47,7 +47,7 @@ impl HttpMiddleware for RequestOptions {
                     "chatgpt-account-id",
                     account
                         .parse()
-                        .map_err(rig_core::http_client::Error::instance)?,
+                        .map_err(rig_core::http_client::Error::permanent)?,
                 );
                 headers.insert(
                     "originator",
@@ -68,12 +68,12 @@ impl HttpMiddleware for RequestOptions {
                 return Ok(bytes);
             }
             let mut body: serde_json::Value =
-                serde_json::from_slice(&bytes).map_err(rig_core::http_client::Error::instance)?;
+                serde_json::from_slice(&bytes).map_err(rig_core::http_client::Error::permanent)?;
             for repair in &self.repairs {
                 crate::policy::apply_repair(&mut body, *repair);
             }
             Ok(serde_json::to_vec(&body)
-                .map_err(rig_core::http_client::Error::instance)?
+                .map_err(rig_core::http_client::Error::permanent)?
                 .into())
         })
     }

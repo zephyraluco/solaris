@@ -305,7 +305,7 @@ mod tests {
     fn picker_and_protocol_use_official_facts_instead_of_manual_model_records() {
         let config = ProviderConfig::default();
         let models = config.models("anthropic");
-        assert!(models.iter().any(|(id, _)| id == "claude-sonnet-4-5"));
+        assert!(models.iter().any(|(id, _)| id == "claude-sonnet-4-6"));
         assert!(
             !models.iter().any(|(id, _)| id == "claude-opus-4-1"),
             "deprecated rows are excluded"

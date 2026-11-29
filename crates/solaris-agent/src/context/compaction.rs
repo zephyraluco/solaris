@@ -94,25 +94,14 @@ impl Compaction {
     /// Keep a legal message boundary; oversized tool results retain their call.
     #[cfg(test)]
     fn cut_point(self, messages: &[Message]) -> usize {
-        let policy = rig_memory::CompactionPolicy {
-            keep_recent: self.keep_recent_tokens as usize,
-            keep_asked: self.keep_recent_tokens as usize,
-            ..Default::default()
-        };
-        policy
-            .cut(
-                &messages
-                    .iter()
-                    .cloned()
-                    .map(std::sync::Arc::new)
-                    .collect::<Vec<_>>(),
-                0,
-                &rig_memory::CompactReason::Asked {
-                    focus: String::new(),
-                },
-                None,
-            )
-            .unwrap_or(0)
+        let messages: Vec<std::sync::Arc<Message>> =
+            messages.iter().cloned().map(std::sync::Arc::new).collect();
+        rig_memory::find_cut_point(
+            &messages,
+            (0, messages.len()),
+            u64::from(self.keep_recent_tokens),
+            false,
+        )
     }
 }
 

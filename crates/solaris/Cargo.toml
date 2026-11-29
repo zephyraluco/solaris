@@ -38,7 +38,7 @@ arboard = { version = "3", default-features = false }
 [dev-dependencies]
 solaris-agent = { workspace = true, features = ["test-utils"] }
 rig-core.workspace = true
-rig-memory = "0.46.0"
+rig-memory = "0.47"
 solaris-backend = { workspace = true, features = ["test-utils"] }
 tempfile = "3"
 # The test suites implement `ModelConnector` for their own local fake backend.

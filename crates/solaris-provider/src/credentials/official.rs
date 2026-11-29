@@ -2,9 +2,8 @@
 use std::sync::Arc;
 
 use rig_core::http_client::HttpClientExt;
-use rig_core::providers::chatgpt::auth::{
-    AuthError, AuthSource, Authenticator, DeviceCodeHandler, MemoryTokenStore, TokenStore,
-};
+use rig_core::providers::auth::{AuthError, DeviceCodeHandler, MemoryTokenStore, TokenStore};
+use rig_core::providers::chatgpt::auth::{AuthSource, Authenticator};
 use serde::{Deserialize, Serialize};
 
 use crate::{Credential, oauth::OAuthError};

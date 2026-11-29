@@ -21,7 +21,7 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 rig-core.workspace = true
-rig-reqwest = { version = "0.46.0", default-features = false, features = ["rustls"] }
+rig-reqwest = { version = "0.47", default-features = false, features = ["rustls"] }
 # `rustls` rather than the platform TLS stack: no OpenSSL to link on Linux and
 # no schannel surprises on Windows. Only the pieces a streaming chat client
 # needs — cookie jars, compression, multipart and the blocking client are all
@@ -34,7 +34,7 @@ reqwest = { version = "0.13", default-features = false, features = [
 ] }
 
 [dev-dependencies]
-rig-memory = "0.46.0"
+rig-memory = "0.47"
 solaris-agent = { workspace = true, features = ["test-utils"] }
 solaris-backend = { path = ".", features = ["test-utils"] }
 # Only the loopback tests need a listening socket.
