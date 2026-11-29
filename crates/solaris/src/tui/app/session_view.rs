@@ -30,6 +30,7 @@ impl App {
             spinner,
             &welcome,
             &self.selection,
+            self.notifications.current(),
         );
     }
 

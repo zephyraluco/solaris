@@ -525,6 +525,19 @@ fn rendered_text(app: &mut App, width: u16, height: u16) -> String {
     out
 }
 
+#[test]
+fn session_notices_are_visible_with_the_prompt_and_inline_wizard() {
+    let mut app = app();
+    app.notifications.error("credential save failed");
+    assert!(rendered_text(&mut app, 80, 24).contains("credential save failed"));
+
+    app.open_connect();
+    app.notifications.warning("connection needs attention");
+    let frame = rendered_text(&mut app, 80, 24);
+    assert!(frame.contains("connection needs attention"));
+    assert!(frame.contains("Connect"));
+}
+
 /// Type a provider API key into the wizard and confirm it.
 fn connect_with_api_key(app: &mut App, key_text: &str) {
     app.submit("/connect".to_string());
