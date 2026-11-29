@@ -742,7 +742,9 @@ async fn compact_memory(
             .and_then(rig_memory::SummaryState::previous_summary)
         {
             Some(previous) => {
-                format!("<conversation>\n{conversation_text}\n</conversation>\n\n{UPDATE_COMPACT_PROMPT}{previous}")
+                format!(
+                    "<conversation>\n{conversation_text}\n</conversation>\n\n{UPDATE_COMPACT_PROMPT}{previous}"
+                )
             }
             None => {
                 format!("<conversation>\n{conversation_text}\n</conversation>\n\n{COMPACT_PROMPT}")
@@ -2005,7 +2007,11 @@ mod tests {
             .await;
 
         let seen = inner.requests();
-        assert_eq!(seen.len(), 3, "official summary requests, then the SDK task");
+        assert_eq!(
+            seen.len(),
+            3,
+            "official summary requests, then the SDK task"
+        );
 
         // The summary call is a plain question: it declares no tools.
         assert!(seen[0].tools.is_empty());

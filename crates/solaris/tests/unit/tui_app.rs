@@ -1885,10 +1885,13 @@ fn footer_shows_context_percentage_bar_with_status_colors() {
 #[test]
 fn fresh_session_starts_at_zero_context_percent_despite_prompt_and_tools() {
     let mut options = app_options();
-    options.prompt_context.project_rules.push(solaris_agent::PromptFile {
-        path: PathBuf::from("AGENTS.md"),
-        content: "Project instruction paragraph. ".repeat(400),
-    });
+    options
+        .prompt_context
+        .project_rules
+        .push(solaris_agent::PromptFile {
+            path: PathBuf::from("AGENTS.md"),
+            content: "Project instruction paragraph. ".repeat(400),
+        });
     let mut app = App::new(options);
     app.tick();
 
@@ -2528,10 +2531,9 @@ async fn an_empty_clipboard_says_so() {
         "something was pasted"
     );
     assert!(
-        app.notifications
-            .current()
-            .is_some_and(|(kind, text)| kind == NoticeKind::Warning
-                && text.contains("clipboard is empty")),
+        app.notifications.current().is_some_and(
+            |(kind, text)| kind == NoticeKind::Warning && text.contains("clipboard is empty")
+        ),
         "an empty clipboard went unmentioned"
     );
 }
@@ -3413,10 +3415,9 @@ async fn ctrl_c_copies_what_was_dragged() {
     assert_eq!(copied.borrow().as_slice(), ["› hello world".to_string()]);
     assert!(!app.quit.get(), "copying a selection must not quit");
     assert!(
-        app.notifications
-            .current()
-            .is_some_and(|(kind, text)| kind == NoticeKind::Info
-                && text.contains("copied 13 characters")),
+        app.notifications.current().is_some_and(
+            |(kind, text)| kind == NoticeKind::Info && text.contains("copied 13 characters")
+        ),
         "copy notification was not recorded"
     );
 }

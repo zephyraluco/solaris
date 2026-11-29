@@ -958,7 +958,10 @@ async fn the_model_command_needs_a_provider_then_lists_its_models() {
 
     let after = harness.draw();
     assert!(!after.contains("Select a model:"), "the picker stayed up");
-    assert!(after.contains(&chosen), "the footer did not adopt {chosen}:\n{after}");
+    assert!(
+        after.contains(&chosen),
+        "the footer did not adopt {chosen}:\n{after}"
+    );
 }
 
 #[tokio::test]
