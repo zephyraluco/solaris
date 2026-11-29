@@ -40,37 +40,45 @@ impl ExecutionEnvironment {
             std::env::current_dir()?.join(path)
         };
 
-        let mut current = PathBuf::new();
-        for component in absolute.components() {
-            match component {
-                Component::Prefix(prefix) => current.push(prefix.as_os_str()),
-                Component::RootDir => current.push(component.as_os_str()),
-                Component::CurDir => {}
-                Component::ParentDir => {
-                    if current.exists()
-                        && let Ok(real) = std::fs::canonicalize(&current)
+        resolve_components(&absolute, 40)
+    }
+}
+
+fn resolve_components(absolute: &Path, remaining_links: usize) -> io::Result<PathBuf> {
+    let mut current = PathBuf::new();
+    for component in absolute.components() {
+        match component {
+            Component::Prefix(prefix) => current.push(prefix.as_os_str()),
+            Component::RootDir => current.push(component.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                current.pop();
+            }
+            Component::Normal(part) => {
+                current.push(part);
+                let metadata = match std::fs::symlink_metadata(&current) {
+                    Ok(metadata) => metadata,
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                    Err(error) => return Err(error),
+                };
+                current = match std::fs::canonicalize(&current) {
+                    Ok(path) => path,
+                    Err(error)
+                        if metadata.is_symlink() && error.kind() == io::ErrorKind::NotFound =>
                     {
-                        current = real;
+                        let remaining = remaining_links.checked_sub(1).ok_or_else(|| {
+                            io::Error::other("too many symbolic links while resolving path")
+                        })?;
+                        let target = std::fs::read_link(&current)?;
+                        current.pop();
+                        resolve_components(&current.join(target), remaining)?
                     }
-                    current.pop();
-                    if current.exists()
-                        && let Ok(real) = std::fs::canonicalize(&current)
-                    {
-                        current = real;
-                    }
-                }
-                Component::Normal(part) => {
-                    current.push(part);
-                    if std::fs::symlink_metadata(&current).is_ok()
-                        && let Ok(real) = std::fs::canonicalize(&current)
-                    {
-                        current = real;
-                    }
-                }
+                    Err(error) => return Err(error),
+                };
             }
         }
-        Ok(current)
     }
+    Ok(current)
 }
 
 fn strip_verbatim(path: &str) -> String {

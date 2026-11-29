@@ -174,6 +174,28 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn writing_through_dangling_symlinks_preserves_the_links() {
+        use std::os::unix::fs::symlink;
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path();
+        symlink("second", path.join("alias")).unwrap();
+        symlink("target", path.join("second")).unwrap();
+        let target = canonicalize(&path.join("alias")).unwrap();
+        assert_eq!(target, path.canonicalize().unwrap().join("target"));
+        atomic_replace(&target, b"created", None, None).unwrap();
+        assert_eq!(std::fs::read(path.join("alias")).unwrap(), b"created");
+        assert_eq!(
+            std::fs::read_link(path.join("alias")).unwrap(),
+            Path::new("second")
+        );
+        assert_eq!(
+            std::fs::read_link(path.join("second")).unwrap(),
+            Path::new("target")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn canonicalization_follows_file_and_directory_symlinks_and_new_suffixes() {
         use std::os::unix::fs::symlink;
         let directory = tempfile::tempdir().unwrap();
