@@ -60,9 +60,6 @@ impl Request {
                             for scope in self.dispatch.scopes() {
                                 dispatch = dispatch.with_scope(scope);
                             }
-                            if let Some(context) = self.dispatch.adapter_context() {
-                                dispatch = dispatch.with_adapter_context(context);
-                            }
                             dispatch
                         })
                         .await

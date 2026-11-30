@@ -5,6 +5,7 @@
 //! welcome box.
 
 pub mod collapsible;
+pub mod dialog;
 pub mod editor;
 pub mod fuzzy;
 pub mod inline_select;
@@ -22,6 +23,10 @@ pub use collapsible::{
     Collapsible, CollapsibleAction, CollapsibleHit, CollapsibleInteraction, CollapsibleLayout,
     CollapsibleRow, CollapsibleState, CollapsibleStatus, CollapsibleStyles,
 };
+pub use dialog::{
+    ChromeLayout, ConfirmDialog, DialogStyles, HINT_CONFIRM, HINT_SELECT, SelectDialog, TextDialog,
+    draw_chrome, draw_hint,
+};
 pub use editor::{CommandHint, Editor};
 pub use fuzzy::{fuzzy_match, fuzzy_score};
 pub use inline_select::{InlineSelect, InlineSelectOutcome, InlineStyles};
@@ -33,4 +38,4 @@ pub use select_list::{SelectItem, SelectList};
 pub use spacer::Spacer;
 pub use subagent_summary::{SubagentSummary, SubagentSummaryStatus};
 pub use text::Text;
-pub use welcome::{WelcomeData, WelcomeEntry, WelcomeStyles, render_welcome};
+pub use welcome::{WelcomeData, WelcomeStyles, render_welcome};

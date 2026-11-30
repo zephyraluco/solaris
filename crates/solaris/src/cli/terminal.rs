@@ -13,7 +13,7 @@ pub(super) fn run(
     startup: Startup,
     overrides: ConnectionOverrides,
     execution: ExecutionSettings,
-    ask_approval: bool,
+    _ask_approval: bool,
     journal: Option<Arc<SessionJournal>>,
 ) -> Result<()> {
     let Startup {
@@ -28,8 +28,8 @@ pub(super) fn run(
         user,
         buddy,
         buddy_path,
-        recent,
-        recent_path,
+        history,
+        history_path,
         settings,
         settings_path,
         ..
@@ -51,9 +51,9 @@ pub(super) fn run(
         greeting: greeting(&user),
         buddy,
         buddy_path,
-        tip: tips::select(recent.len()).content.to_string(),
-        recent,
-        recent_path,
+        tip: tips::select(history.len()).content.to_string(),
+        history,
+        history_path,
         preferences: settings,
         settings_path,
         quit: tui.quit_flag(),
@@ -68,7 +68,10 @@ pub(super) fn run(
         skills: resources.skills,
         prompt_context: resources.prompt,
         resource_paths: Some(resource_paths),
-        ask_approval,
+        // Interactive TUI sessions always attach the confirmation channel so
+        // `default` confirms mutating tools, `ask` confirms every tool, and
+        // `auto` runs tools automatically without prompting.
+        ask_approval: true,
         execution,
         registry: Some(registry),
         journal,

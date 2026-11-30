@@ -10,7 +10,7 @@ workspace = true
 
 [dependencies]
 rig-core.workspace = true
-rig-reqwest = { version = "0.46.0", default-features = false, features = ["rustls"] }
+rig-reqwest = { version = "0.47", default-features = false, features = ["rustls"] }
 solaris-types = { workspace = true }
 tempfile = "3"
 solaris-backend = { workspace = true }
@@ -23,7 +23,7 @@ reqwest = { version = "0.13", default-features = false, features = ["json", "rus
 sha2 = "0.10"
 
 [dev-dependencies]
-rig-memory = "0.46.0"
+rig-memory = "0.47"
 solaris-agent = { workspace = true, features = ["test-utils"] }
 solaris-backend = { workspace = true, features = ["test-utils"] }
 base64 = "0.22"

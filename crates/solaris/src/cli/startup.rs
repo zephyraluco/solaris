@@ -2,13 +2,13 @@ use std::{path::PathBuf, sync::Arc};
 
 use anyhow::Result;
 use solaris::tui::buddy::{Companion, load_soul};
-use solaris::{Config, Mode, Preferences, RecentActivity};
+use solaris::{Config, Mode, Preferences};
 use solaris_agent::{ResourcePaths, ResourceSnapshot, ToolSelection};
 use solaris_provider::{AuthStore, BackendChoice, BackendOptions, choose_backend, provider_spec};
 
 use solaris::application::{
     resources::read_mcp_config,
-    startup::{config_dir, home_dir, load_auth, load_recent, load_settings, user_id},
+    startup::{config_dir, home_dir, load_auth, load_history, load_settings, user_id},
 };
 
 use super::Args;
@@ -19,8 +19,8 @@ pub(super) struct Startup {
     pub(super) auth_path: Option<PathBuf>,
     pub(super) buddy: Companion,
     pub(super) buddy_path: Option<PathBuf>,
-    pub(super) recent: RecentActivity,
-    pub(super) recent_path: Option<PathBuf>,
+    pub(super) history: Vec<String>,
+    pub(super) history_path: Option<PathBuf>,
     pub(super) settings: Preferences,
     pub(super) settings_path: Option<PathBuf>,
     pub(super) user: String,
@@ -35,12 +35,17 @@ pub(super) struct Startup {
 
 impl Startup {
     pub(super) fn load(args: &Args) -> Result<Self> {
+        let explicit_mode = if args.plan {
+            Some(Mode::Plan)
+        } else {
+            args.mode.as_deref().and_then(Mode::parse)
+        };
         let mut config = Config {
             theme: args
                 .theme
                 .clone()
                 .unwrap_or_else(|| Config::default().theme),
-            mode: if args.plan { Mode::Plan } else { Mode::Build },
+            mode: explicit_mode.unwrap_or(Mode::Default),
             ..Config::default()
         };
         if let Some(model) = &args.model {
@@ -52,21 +57,41 @@ impl Startup {
             Ok(selection) => selection,
             Err(message) => anyhow::bail!("{message}"),
         };
-        // A name that matches nothing is almost always a typo, and silently
-        // declaring nothing would look like the tool simply refused to run.
-        let registry = solaris_agent::agent_tool_registry();
 
         let state_dir = config_dir();
         let auth_path = state_dir.as_ref().map(|dir| dir.join("auth.json"));
         let buddy_path = state_dir.as_ref().map(|dir| dir.join("companion.json"));
-        let recent_path = state_dir.as_ref().map(|dir| dir.join("recent.json"));
+        let history_path = state_dir.as_ref().map(|dir| dir.join("history.json"));
         let settings_path = state_dir.as_ref().map(|dir| dir.join("settings.json"));
 
         let mut auth = load_auth(auth_path.as_deref())?;
         let user = user_id();
         let buddy = Companion::new(&user, load_soul(buddy_path.as_deref()));
-        let recent = load_recent(recent_path.as_deref());
+        let history = load_history(history_path.as_deref());
         let settings = load_settings(settings_path.as_deref());
+
+        let shell_options = solaris_agent::ShellOptions {
+            shell_path: std::env::var_os("SOLARIS_SHELL_PATH")
+                .filter(|value| !value.is_empty())
+                .map(PathBuf::from)
+                .or_else(|| {
+                    settings
+                        .shell_path
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|value| !value.is_empty())
+                        .map(PathBuf::from)
+                }),
+            command_prefix: settings
+                .shell_command_prefix
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned),
+        };
+        // A name that matches nothing is almost always a typo, and silently
+        // declaring nothing would look like the tool simply refused to run.
+        let registry = solaris_agent::agent_tool_registry_with_shell(shell_options);
 
         let resource_paths = ResourcePaths {
             cwd: std::env::current_dir()?,
@@ -92,7 +117,7 @@ impl Startup {
         {
             config.theme = theme.clone();
         }
-        if !args.plan
+        if explicit_mode.is_none()
             && let Some(mode) = settings.mode
         {
             config.mode = mode;
@@ -143,8 +168,8 @@ impl Startup {
             auth_path,
             buddy,
             buddy_path,
-            recent,
-            recent_path,
+            history,
+            history_path,
             settings,
             settings_path,
             user,

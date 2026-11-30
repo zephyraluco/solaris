@@ -1,7 +1,7 @@
 //! Usage fallback uses the same official native-message counter as context projection.
 use rig_core::completion::{CompletionRequest, CompletionResponse};
 use rig_core::message::{AssistantMessage, Message};
-use rig_memory::{HeuristicTokenCounter, TokenCounter};
+use rig_memory::HeuristicTokenCounter;
 use solaris_backend::Usage;
 
 pub(crate) fn request_tokens(request: &CompletionRequest) -> u32 {

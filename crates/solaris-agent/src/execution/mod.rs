@@ -429,6 +429,19 @@ impl Runner {
             .into();
         }
 
+        let parsed_subagent = if call.name == SUBAGENT_TOOL {
+            let Some(subagent) = &self.subagent else {
+                return ToolResult::error(call, "subagent delegation is disabled in this session")
+                    .into();
+            };
+            match subagent.parse(call.input.clone()) {
+                Ok(task) => Some((Arc::clone(subagent), task)),
+                Err(output) => return ToolResult::error(call, output.text).into(),
+            }
+        } else {
+            None
+        };
+
         let approval = tokio::select! {
             biased;
             _ = wait_for_cancel(&self.cancel) => return ToolResult::error(call, "the turn was cancelled while waiting for approval").into(),
@@ -511,15 +524,7 @@ impl Runner {
                 ),
                 crate::UsageTotals::default(),
             )
-        } else if call.name == SUBAGENT_TOOL {
-            let Some(subagent) = &self.subagent else {
-                return ToolResult::error(call, "subagent delegation is disabled in this session")
-                    .into();
-            };
-            let task = match subagent.parse(call.input.clone()) {
-                Ok(task) => task,
-                Err(output) => return ToolResult::error(call, output.text).into(),
-            };
+        } else if let Some((subagent, task)) = parsed_subagent {
             let background = task.background;
             let existing = match task
                 .resume_id
@@ -535,10 +540,7 @@ impl Runner {
             };
             let id = match existing {
                 Some(id) => id,
-                None => match self
-                    .jobs
-                    .start(Arc::clone(subagent), task, ctx, tx.clone(), &call.id)
-                {
+                None => match self.jobs.start(subagent, task, ctx, tx.clone(), &call.id) {
                     Ok(id) => id,
                     Err(error) => return ToolResult::error(call, error.to_string()).into(),
                 },
@@ -668,10 +670,6 @@ async fn compact_memory(
     fallback_window: u32,
     force: bool,
 ) -> SummaryOutcome {
-    use rig_core::{
-        effect::{Answered, EffectId, EffectKind},
-        serve::{Dispatch, Serve},
-    };
     let mut outcome = SummaryOutcome::default();
     if cancel.is_cancelled() {
         return outcome;
@@ -680,48 +678,15 @@ async fn compact_memory(
         Ok(native) => native,
         Err(_) => return outcome,
     };
-    let caps = inner.capabilities();
+    let Some(plan) =
+        rig_memory::prepare_compaction(&native, u64::from(config.keep_recent_tokens), force)
+    else {
+        return outcome;
+    };
     let provider = match rig_core::providers::registry::ProviderId::declare("solaris") {
         Ok(provider) => provider,
         Err(_) => return outcome,
     };
-    let mut spec = rig_core::catalog::ModelSpec::new(provider, "session");
-    spec.context_window = caps
-        .context_window
-        .or((fallback_window > 0).then_some(fallback_window));
-    spec.max_input_tokens = caps.max_input;
-    spec.max_output_tokens = caps.max_output.or(caps.output_budget);
-    let mut policy = rig_memory::CompactionPolicy {
-        keep_recent: config.keep_recent_tokens as usize,
-        keep_asked: config.keep_recent_tokens as usize,
-        clearing: rig_memory::ClearToolOutputs::new(config.keep_recent_tokens as usize),
-        ..Default::default()
-    };
-    // Work on the loaded copy. Clearing and summarization are committed
-    // together only after a valid summary, so failed requests lose no context.
-    policy.clearing.clear_conversation(
-        &mut native,
-        rig_core::conversation::Author::plugin("solaris"),
-    );
-    let state = rig_memory::summary_state(&native);
-    policy.summarizer.prompts.system = if state.summary.is_empty() {
-        COMPACT_PROMPT.into()
-    } else {
-        UPDATE_COMPACT_PROMPT.into()
-    };
-    let reason = if force {
-        rig_memory::CompactReason::Asked {
-            focus: String::new(),
-        }
-    } else {
-        rig_memory::CompactReason::Threshold
-    };
-    if policy
-        .cut_summary(&native, &state, &reason, &spec)
-        .is_none()
-    {
-        return outcome;
-    }
     let client = tokio::select! {
         biased;
         _ = wait_for_cancel(cancel) => return outcome,
@@ -730,22 +695,23 @@ async fn compact_memory(
     // A catalog or credential refresh may have happened while preparing the
     // connection. Build the actual summary from that connection's fixed facts.
     let caps = client.capabilities();
+    let mut spec = rig_core::catalog::ModelSpec::new(provider, "session");
     spec.context_window = caps
         .context_window
         .or((fallback_window > 0).then_some(fallback_window));
     spec.max_input_tokens = caps.max_input;
     spec.max_output_tokens = caps.max_output.or(caps.output_budget);
-    let plan = match policy.plan_summary(&native, &state, &reason, &spec) {
-        Ok(Some(plan)) => plan,
-        _ => return outcome,
-    };
-    let keep = plan.keep_from;
-    let cut = keep
-        .and_then(|id| native.index_of(id))
-        .unwrap_or(native.messages().len());
-    let mut state = plan.state;
-    let request = plan.request;
-    let summary = {
+
+    async fn run_summary(
+        client: &solaris_backend::ModelClient,
+        cancel: &Cancel,
+        request: rig_core::completion::CompletionRequest,
+        outcome: &mut SummaryOutcome,
+    ) -> Option<String> {
+        use rig_core::{
+            effect::{Answered, EffectId, EffectKind},
+            serve::{Dispatch, Serve},
+        };
         let input_tokens = crate::context::estimate::request_tokens(&request);
         let kind = EffectKind::Completion {
             request: Arc::new(request),
@@ -753,24 +719,68 @@ async fn compact_memory(
         };
         let answer = tokio::select! {
             biased;
-            _ = wait_for_cancel(cancel) => return outcome,
+            _ = wait_for_cancel(cancel) => return None,
             result = async { client.serve(kind, Dispatch::new(EffectId::from_raw(0), true)).await.into_outcome().await } => result,
         };
         let Ok(Answered::Completion(response)) = answer else {
+            return None;
+        };
+        let usage = crate::context::estimate::usage(input_tokens, &response);
+        let cost = client.settle(usage, response.usage.cost).ok()?;
+        outcome.usage = outcome.usage.merge(usage);
+        outcome.cost_usd += cost;
+        rig_memory::summary_text(&response, "compaction").ok()
+    }
+
+    let history_summary = if plan.to_summarize.is_empty() {
+        rig_memory::no_history(plan.previous.as_ref())
+    } else {
+        let conversation_text = rig_memory::serialize_conversation(&plan.to_summarize);
+        let prompt = match plan
+            .previous
+            .as_ref()
+            .and_then(rig_memory::SummaryState::previous_summary)
+        {
+            Some(previous) => {
+                format!(
+                    "<conversation>\n{conversation_text}\n</conversation>\n\n{UPDATE_COMPACT_PROMPT}{previous}"
+                )
+            }
+            None => {
+                format!("<conversation>\n{conversation_text}\n</conversation>\n\n{COMPACT_PROMPT}")
+            }
+        };
+        let Ok(request) = rig_memory::summarization_request(
+            (rig_memory::SUMMARIZATION_SYSTEM_PROMPT, prompt),
+            &spec,
+            None,
+            None,
+        ) else {
             return outcome;
         };
-        outcome.usage = crate::context::estimate::usage(input_tokens, &response);
-        outcome.cost_usd = match client.settle(outcome.usage, response.usage.cost) {
-            Ok(cost) => cost,
-            Err(_) => return outcome,
+        let Some(text) = run_summary(&client, cancel, request, &mut outcome).await else {
+            return outcome;
         };
-        match rig_memory::Summarizer::summary_text(&response) {
-            Ok(summary) => summary,
-            Err(_) => return outcome,
-        }
+        text
     };
-    state.summary = summary.clone();
-    if rig_memory::apply_summary(&mut native, keep, &state).is_none() {
+    let summary = if plan.turn_prefix.is_empty() {
+        history_summary
+    } else {
+        let Ok(request) = rig_memory::turn_prefix_request(&plan.turn_prefix, "", &spec, None)
+        else {
+            return outcome;
+        };
+        let Some(prefix) = run_summary(&client, cancel, request, &mut outcome).await else {
+            return outcome;
+        };
+        rig_memory::merge_split_turn(&history_summary, &prefix)
+    };
+    let state = rig_memory::SummaryState {
+        summary: summary.clone(),
+        read_files: plan.files.read_files,
+        modified_files: plan.files.modified_files,
+    };
+    if rig_memory::apply_summary(&mut native, &plan.replaces, &state).is_none() {
         return outcome;
     }
     if let Err(error) = rig_memory::save(&conversation.storage(), "conversation", &mut native) {
@@ -779,7 +789,7 @@ async fn compact_memory(
     }
     conversation.refresh();
     outcome.text = Some(summary);
-    outcome.dropped = cut;
+    outcome.dropped = plan.replaces.len();
     outcome
 }
 
@@ -792,7 +802,7 @@ pub(crate) async fn compact_now(
     if !config.enabled {
         return None;
     }
-    let outcome = compact_memory(inner, cancel, conversation, config, 0, true).await;
+    let outcome = compact_memory(inner, cancel, conversation, config, 0, false).await;
     outcome.text.map(|_| outcome.dropped)
 }
 
@@ -1070,7 +1080,7 @@ mod tests {
                 follow_up: self.follow_up,
                 conversation: Arc::clone(&self.conversation),
                 system: crate::context::prompt::system_prompt(
-                    Mode::Build,
+                    Mode::Default,
                     &[],
                     &crate::context::skills::Skills::empty(),
                     None,
@@ -1561,7 +1571,7 @@ mod tests {
             follow_up: Queue::new(),
             conversation: Arc::new(Conversation::new()),
             system: crate::context::prompt::system_prompt(
-                Mode::Build,
+                Mode::Default,
                 &[],
                 &crate::context::skills::Skills::empty(),
                 None,
@@ -1953,7 +1963,7 @@ mod tests {
     /// Shared by the tests that look for it and the one that must not find it,
     /// so a change to the wording cannot make one of them pass for the wrong
     /// reason.
-    const SUMMARY_MARKER: &str = "The conversation before this point was compacted";
+    const SUMMARY_MARKER: &str = "The conversation history before this point was compacted";
 
     /// A conversation long enough to outgrow a small budget.
     ///
@@ -1974,8 +1984,10 @@ mod tests {
     async fn an_over_budget_conversation_is_summarized_before_the_model_reads_it() {
         let inner = Scripted::new(vec![
             // The summarizer answers first, because compaction runs before the
-            // round it is there to protect.
+            // round it is there to protect. A split turn summarizes its prefix
+            // in a second summary call.
             round(vec![AgentEvent::TextDelta("we added a flag".to_string())]),
+            round(vec![AgentEvent::TextDelta("current turn".to_string())]),
             round(vec![AgentEvent::TextDelta("done".to_string())]),
         ]);
         let options = AgentOptions {
@@ -1995,20 +2007,23 @@ mod tests {
             .await;
 
         let seen = inner.requests();
-        assert_eq!(seen.len(), 2, "official summary request, then the SDK task");
+        assert_eq!(
+            seen.len(),
+            3,
+            "official summary requests, then the SDK task"
+        );
 
         // The summary call is a plain question: it declares no tools.
         assert!(seen[0].tools.is_empty());
+        assert!(seen[1].tools.is_empty());
         assert!(
-            seen[0].history[0]
-                .text()
-                .contains("a conversation to summarize"),
+            request_text(&seen[0]).contains("a conversation to summarize"),
             "the summarizer is told what it is for: {}",
-            seen[0].history[0].text()
+            request_text(&seen[0])
         );
 
         // The round that follows reads the summary where the messages were.
-        let round = &seen[1];
+        let round = &seen[2];
         assert!(
             round.history[0].text().contains("You are solaris"),
             "the system prompt still leads: {}",
@@ -2157,6 +2172,7 @@ mod tests {
         // existed for one turn would be paid for again by the next one.
         let inner = Scripted::new(vec![
             round(vec![AgentEvent::TextDelta("we added a flag".to_string())]),
+            round(vec![AgentEvent::TextDelta("current turn".to_string())]),
             round(vec![AgentEvent::TextDelta("first".to_string())]),
         ]);
         let options = AgentOptions {
@@ -2252,7 +2268,8 @@ mod tests {
             summary: "## Goal\nwhat came before".into(),
             ..Default::default()
         };
-        rig_memory::apply_summary(&mut native, None, &state).expect("initial summary");
+        let replaces = native.messages().to_vec();
+        rig_memory::apply_summary(&mut native, &replaces, &state).expect("initial summary");
         native.extend(long_history(12));
         rig_memory::save(&conversation.storage(), "conversation", &mut native)
             .expect("save summary state");
@@ -2266,9 +2283,9 @@ mod tests {
         let seen = inner.requests();
         assert_eq!(seen.len(), 2, "a summary call, then the round");
         assert!(
-            seen[0].history[0].text().contains("Update it"),
+            request_text(&seen[0]).contains("Update it"),
             "the summarizer is told to update rather than write: {}",
-            seen[0].history[0].text()
+            request_text(&seen[0])
         );
         assert!(
             request_text(&seen[0]).contains("what came before"),
@@ -2361,6 +2378,7 @@ mod tests {
                 },
             ],
             round(vec![AgentEvent::TextDelta("history summary".into())]),
+            round(vec![AgentEvent::TextDelta("turn prefix summary".into())]),
             round(vec![AgentEvent::TextDelta("finished task".into())]),
         ]);
         let tool = Arc::new(Recording::default());
@@ -2393,10 +2411,11 @@ mod tests {
         assert!(result < compacted && compacted < answer);
         assert_eq!(tool.calls.lock().unwrap().len(), 1);
         let requests = inner.requests();
-        assert_eq!(requests.len(), 3);
+        assert_eq!(requests.len(), 4);
         assert!(requests[1].tools.is_empty());
-        assert!(request_text(&requests[2]).contains("history summary"));
-        let history = &requests[2].history;
+        assert!(requests[2].tools.is_empty());
+        assert!(request_text(&requests[3]).contains("history summary"));
+        let history = &requests[3].history;
         rig_core::conversation::pairing::validate(history).unwrap();
     }
 
@@ -2445,9 +2464,9 @@ mod tests {
             let requests = model.requests();
             assert_eq!(requests.len(), 1);
             let input = request_text(&requests[0]);
-            assert!(input.contains(rig_memory::ClearToolOutputs::PLACEHOLDER));
-            assert!(input.contains("RECENT_OUTPUT_MARKER"));
-            assert!(!input.contains("OLD_OUTPUT_MARKER"));
+            assert!(input.contains("more characters truncated"));
+            assert!(input.contains("OLD_OUTPUT_MARKER"));
+            assert!(!input.contains("RECENT_OUTPUT_MARKER"));
             if !success {
                 assert_eq!(conversation.snapshot(), original);
             }
@@ -2495,9 +2514,9 @@ mod tests {
             Some(5)
         );
         let seen = scripted.requests();
-        assert_eq!(seen.len(), 1);
-        assert!(request_text(&seen[0]).contains("current target: parser.rs"));
-        assert!(request_text(&seen[0]).contains("preserve flags"));
+        assert_eq!(seen.len(), 2);
+        assert!(request_text(&seen[1]).contains("current target: parser.rs"));
+        assert!(request_text(&seen[1]).contains("preserve flags"));
         let kept = conversation.snapshot();
         assert!(kept[0].text().contains("history summary"));
         assert!(

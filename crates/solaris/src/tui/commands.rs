@@ -1,7 +1,7 @@
 //! The slash commands the prompt accepts, and the views built over them.
 //!
 //! [`PROMPT_SLASH_COMMANDS`] is the single source of truth: parsing, the
-//! editor's completion popup, the Ctrl+K palette and the help dialog all read
+//! editor's completion popup, and the help dialog all read
 //! this one table rather than each keeping a list of their own. Running a
 //! command is deliberately not here — the table is data, and
 //! `App::execute_command` is what decides what each name does.
@@ -10,9 +10,8 @@
 //! command but one per skill, so the table carries the `skill:` prefix alone and
 //! [`hints`] expands it into a row per skill for the editor.
 
-use solaris_agent::{Skill, Skills};
+use solaris_agent::Skills;
 use solaris_tui::components::editor::CommandHint;
-use solaris_tui::components::select_list::SelectItem;
 
 /// What an invocation is written as: `/skill:<name>`.
 ///
@@ -68,8 +67,8 @@ pub const PROMPT_SLASH_COMMANDS: &[SlashCommandSpec] = &[
     },
     SlashCommandSpec {
         name: "mode",
-        description: "Toggle build / plan mode",
-        args: "",
+        description: "Switch mode (default / plan / auto / ask)",
+        args: "[default|plan|auto|ask]",
     },
     SlashCommandSpec {
         name: "compact",
@@ -88,13 +87,8 @@ pub const PROMPT_SLASH_COMMANDS: &[SlashCommandSpec] = &[
     },
     SlashCommandSpec {
         name: "skills",
-        description: "List the skills available",
+        description: "Select a skill",
         args: "",
-    },
-    SlashCommandSpec {
-        name: SKILL_PREFIX,
-        description: "Load a skill's instructions",
-        args: "<name> [request]",
     },
     SlashCommandSpec {
         name: "clear",
@@ -172,54 +166,12 @@ pub fn parse_slash_command(input: &str) -> Option<SlashCommand> {
 
 /// Completion hints for the editor's slash-command popup.
 ///
-/// The `skill:` entry is left out here even though `/help` and the palette carry
-/// it: a placeholder for a name the editor can list itself is worse than the
-/// names. Typing `/skill` offers every skill by name, with what it is for and
-/// where it came from, and picking one completes the whole invocation.
-pub fn hints(skills: &Skills) -> Vec<CommandHint> {
-    let mut hints: Vec<CommandHint> = PROMPT_SLASH_COMMANDS
-        .iter()
-        .filter(|spec| spec.name != SKILL_PREFIX)
-        .map(|spec| CommandHint::new(spec.name, spec.description, spec.args))
-        .collect();
-    hints.extend(skills.iter().map(skill_hint));
-    hints
-}
-
-/// One skill as a completion row.
-///
-/// The badge comes first so the descriptions line up behind it, and the
-/// invocation carries an `args`, which is what makes the editor leave a space
-/// after it for the request.
-fn skill_hint(skill: &Skill) -> CommandHint {
-    CommandHint::new(
-        format!("{SKILL_PREFIX}{}", skill.name()),
-        format!(
-            "[{}] {}{}",
-            skill.source().badge(),
-            skill.description_inline(),
-            if skill.disable_model_invocation() {
-                " (explicit only)"
-            } else {
-                ""
-            }
-        ),
-        "[request]",
-    )
-}
-
-/// Items for the Ctrl+K command palette.
-pub fn palette_items() -> Vec<SelectItem> {
+/// Only top-level slash commands (including `/skills`) are shown here; choosing
+/// `/skills` opens the inline skill picker to insert `@<skill> `.
+pub fn hints(_skills: &Skills) -> Vec<CommandHint> {
     PROMPT_SLASH_COMMANDS
         .iter()
-        .map(|spec| {
-            let item = SelectItem::new(spec.name, format!("/{}", spec.name));
-            if spec.args.is_empty() {
-                item.description(spec.description)
-            } else {
-                item.description(format!("{} — {}", spec.description, spec.args))
-            }
-        })
+        .map(|spec| CommandHint::new(spec.name, spec.description, spec.args))
         .collect()
 }
 
@@ -276,50 +228,23 @@ mod tests {
     }
 
     #[test]
-    fn hints_cover_every_command_that_is_not_a_skill() {
-        let hints = hints(&Skills::empty());
-        let expected: Vec<&SlashCommandSpec> = PROMPT_SLASH_COMMANDS
-            .iter()
-            .filter(|spec| spec.name != SKILL_PREFIX)
-            .collect();
+    fn hints_only_include_top_level_slash_commands() {
+        let skills = skills_holding("pdf-tools", "Extract text from PDFs.");
+        let hints = hints(&skills);
 
-        assert_eq!(hints.len(), expected.len());
-        for (hint, spec) in hints.iter().zip(expected) {
+        assert_eq!(hints.len(), PROMPT_SLASH_COMMANDS.len());
+        for (hint, spec) in hints.iter().zip(PROMPT_SLASH_COMMANDS) {
             assert_eq!(hint.name, spec.name);
             assert_eq!(hint.description, spec.description);
             assert_eq!(hint.args, spec.args);
         }
-    }
-
-    #[test]
-    fn hints_offer_one_badged_row_per_skill_and_no_placeholder() {
-        let skills = skills_holding("pdf-tools", "Extract text from PDFs.");
-        let hints = hints(&skills);
-
         assert!(
-            hints.iter().all(|hint| hint.name != SKILL_PREFIX),
-            "`skill:` is a prefix, not a row: {:?}",
+            hints
+                .iter()
+                .all(|hint| !hint.name.starts_with(SKILL_PREFIX)),
+            "individual skills must not be expanded into /skill:<name> hints: {:?}",
             hints.iter().map(|hint| &hint.name).collect::<Vec<_>>()
         );
-
-        let hint = hints.last().expect("a row for the skill");
-        assert_eq!(hint.name, "skill:pdf-tools");
-        assert_eq!(hint.description, "[p] Extract text from PDFs.");
-        assert_eq!(
-            hint.args, "[request]",
-            "an args is what makes the editor leave room for the request"
-        );
-    }
-
-    #[test]
-    fn palette_items_are_every_command_named_with_a_slash() {
-        let items = palette_items();
-        assert_eq!(items.len(), PROMPT_SLASH_COMMANDS.len());
-        for (item, spec) in items.iter().zip(PROMPT_SLASH_COMMANDS) {
-            // The value is fed back through `App::submit`, which re-adds the
-            // slash; the label is what the palette shows.
-            assert_eq!(item.value, spec.name);
-            assert_eq!(item.label, format!("/{}", spec.name));
-        }
+        assert!(hints.iter().any(|hint| hint.name == "skills"));
     }
 }

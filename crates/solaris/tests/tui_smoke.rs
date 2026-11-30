@@ -166,7 +166,7 @@ impl InspectingBackend {
                 read("second"),
                 AgentEvent::ToolCall(ToolCall::new(
                     "command",
-                    "bash",
+                    solaris_agent::SHELL_TOOL,
                     serde_json::json!({"command":"echo solaris-shell-output"}),
                 )),
                 read("third"),
@@ -637,12 +637,8 @@ fn the_first_frame_is_the_terminal_ready_for_input() {
         text.contains("Tips for getting started"),
         "tips missing:\n{text}"
     );
-    assert!(
-        text.contains("No recent activity"),
-        "activity placeholder missing:\n{text}"
-    );
     assert!(text.contains("Ask anything"), "{text}");
-    assert!(text.contains("BUILD"), "{text}");
+    assert!(text.contains("DEFAULT"), "{text}");
     // The footer names the backend that would answer, which under test is the
     // stand-in rather than a provider.
     assert!(text.contains("fake"), "{text}");
@@ -685,7 +681,11 @@ fn tab_on_the_slash_menu_fills_the_command_in() {
     harness.key(KeyCode::Enter);
     harness.tui.tick();
     let text = harness.draw();
-    assert!(text.contains("theme: light"), "{text}");
+    assert!(!text.contains("/theme light"), "{text}");
+    assert_eq!(
+        harness.terminal.backend().buffer()[(1, FOOTER)].fg,
+        Theme::light().muted
+    );
 }
 
 #[tokio::test]
@@ -737,37 +737,6 @@ fn filtering_the_slash_completion_popup_renders_the_single_match() {
 }
 
 #[test]
-fn command_palette_renders_the_claude_picker_and_captures_input() {
-    let mut harness = Harness::new();
-    harness.ctrl('k');
-
-    let text = harness.draw();
-    assert!(text.contains("Commands"), "{text}");
-    assert!(text.contains("Select a command:"), "{text}");
-    assert!(text.contains("Enter to select · Esc to cancel"), "{text}");
-
-    // The palette numbers its rows to fit however many commands there are, so
-    // only the row's own text is asserted here; that the first row is the
-    // selected one is the next test's business.
-    assert!(text.contains("❯"), "{text}");
-    assert!(
-        text.contains("1. /help · Show keyboard shortcuts"),
-        "{text}"
-    );
-
-    // While the overlay is modal, typing filters the palette, not the editor.
-    harness.type_str("mode");
-    let text = harness.draw();
-    assert!(text.contains("filter: mode"), "{text}");
-    assert!(text.contains("/mode"), "{text}");
-
-    // Escape closes it.
-    harness.key(KeyCode::Esc);
-    let text = harness.draw();
-    assert!(!text.contains("Select a command:"), "{text}");
-}
-
-#[test]
 fn theme_picker_applies_the_highlighted_theme() {
     let mut harness = Harness::new();
     harness.type_str("/theme");
@@ -786,7 +755,10 @@ fn theme_picker_applies_the_highlighted_theme() {
     let text = harness.draw();
 
     assert!(!text.contains("Select a theme:"), "{text}");
-    assert!(text.contains("theme: light"), "{text}");
+    assert_eq!(
+        harness.terminal.backend().buffer()[(1, FOOTER)].fg,
+        Theme::light().muted
+    );
 }
 
 #[test]
@@ -796,7 +768,8 @@ fn help_overlay_opens_and_closes() {
 
     let text = harness.draw();
     assert!(text.contains("Keyboard"), "{text}");
-    assert!(text.contains("ctrl+k"), "{text}");
+    assert!(text.contains("ctrl+t"), "{text}");
+    assert!(!text.contains("ctrl+k"), "{text}");
 
     harness.key(KeyCode::Esc);
     let text = harness.draw();
@@ -811,7 +784,11 @@ fn theme_command_applies_immediately() {
     harness.type_str("/theme light");
     harness.key(KeyCode::Enter);
     let text = harness.draw();
-    assert!(text.contains("light"), "{text}");
+    assert!(!text.contains("Select a theme:"), "{text}");
+    assert_eq!(
+        harness.terminal.backend().buffer()[(1, FOOTER)].fg,
+        Theme::light().muted
+    );
 }
 
 #[tokio::test]
@@ -827,8 +804,14 @@ async fn prompt_streams_a_reply_rendered_as_markdown() {
     assert!(text.contains("Reply"), "reply missing:\n{text}");
     assert!(!text.contains("## Reply"), "raw markdown leaked:\n{text}");
     assert!(!text.contains("generating"), "spinner stuck:\n{text}");
-    // The footer reports the tokens the backend reported.
-    assert!(text.contains("tok"), "token counter missing:\n{text}");
+    // Completed turn displays working duration, completion timestamp, and model/backend info.
+    assert!(
+        text.lines()
+            .any(|line| line.trim_start().starts_with("✓ ") && line.contains("fake")),
+        "completion footer missing:\n{text}"
+    );
+    // The footer reports context usage via a percentage Gauge.
+    assert!(text.contains('%'), "context gauge missing:\n{text}");
 }
 
 #[tokio::test]
@@ -928,12 +911,15 @@ async fn the_model_command_needs_a_provider_then_lists_its_models() {
     let mut harness = Harness::new();
 
     // With nothing connected there is no model list to choose from, so the
-    // command explains itself instead of opening an empty picker.
+    // command does not open an empty picker.
     harness.type_str("/model");
     harness.key(KeyCode::Enter);
     let frame = harness.draw();
     assert!(!frame.contains("Select a model:"), "{frame}");
-    assert!(frame.contains("/connect"), "no advice was shown:\n{frame}");
+    assert!(
+        frame.contains(solaris::tui::keymap::FOOTER_HINT),
+        "footer hint missing:\n{frame}"
+    );
 
     // Connect a provider by API key; the wizard's own model step takes the
     // first model it offers.
@@ -960,12 +946,22 @@ async fn the_model_command_needs_a_provider_then_lists_its_models() {
         "{frame}"
     );
 
+    let chosen = solaris_provider::ProviderConfig::default().models("anthropic")[1]
+        .0
+        .clone();
     harness.key(KeyCode::Down);
     harness.key(KeyCode::Enter);
+    for _ in 0..10 {
+        tokio::task::yield_now().await;
+        harness.tui.tick();
+    }
 
     let after = harness.draw();
     assert!(!after.contains("Select a model:"), "the picker stayed up");
-    assert!(after.contains("model:"), "the choice was not announced");
+    assert!(
+        after.contains(&chosen),
+        "the footer did not adopt {chosen}:\n{after}"
+    );
 }
 
 #[tokio::test]
@@ -994,16 +990,16 @@ async fn dragging_the_footer_then_ctrl_c_copies_what_it_shows() {
         .expect("a footer row")
         .chars()
         .collect();
-    let expected: String = footer[1..=14].iter().collect();
+    let expected: String = footer[1..=16].iter().collect();
     assert!(
-        expected.contains("fake") && expected.contains("BUILD"),
+        expected.contains("fake") && expected.contains("DEFAULT"),
         "unexpected footer: {expected:?}"
     );
 
     harness.mouse(MouseEventKind::Down(MouseButton::Left), 1, FOOTER);
-    harness.mouse(MouseEventKind::Drag(MouseButton::Left), 14, FOOTER);
+    harness.mouse(MouseEventKind::Drag(MouseButton::Left), 16, FOOTER);
     let _ = harness.draw();
-    harness.mouse(MouseEventKind::Up(MouseButton::Left), 14, FOOTER);
+    harness.mouse(MouseEventKind::Up(MouseButton::Left), 16, FOOTER);
     harness.tui.tick();
 
     assert!(
@@ -1076,14 +1072,61 @@ async fn cells_inside_a_dialog_are_selectable_too() {
 }
 
 #[tokio::test]
+async fn ctrl_c_copies_selected_text_inside_a_dialog_without_closing_it() {
+    let (clipboard, copied) = clipboard_for(None);
+    let mut harness = Harness::with_clipboard(clipboard);
+    harness.key(KeyCode::F(1));
+
+    let frame = harness.draw();
+    let row = frame
+        .lines()
+        .position(|line| line.contains("Keyboard"))
+        .expect("help dialog") as u16;
+    let line = frame.lines().nth(row as usize).unwrap();
+    let byte = line.find("Keyboard").unwrap();
+    let col = line[..byte].chars().count() as u16;
+    let end = col + "Keyboard".len() as u16 - 1;
+
+    harness.mouse(MouseEventKind::Down(MouseButton::Left), col, row);
+    harness.mouse(MouseEventKind::Drag(MouseButton::Left), end, row);
+    harness.mouse(MouseEventKind::Up(MouseButton::Left), end, row);
+    let _ = harness.draw();
+
+    harness.ctrl('c');
+    harness.tui.tick();
+    let after = harness.draw();
+
+    assert_eq!(copied.borrow().as_slice(), ["Keyboard"]);
+    assert!(
+        after.contains("Keyboard"),
+        "copying must keep the dialog open:\n{after}"
+    );
+}
+
+#[tokio::test]
 async fn mode_toggle_repaints_the_footer() {
     let mut harness = Harness::new();
-    assert!(harness.draw().contains("BUILD"));
+    assert!(harness.draw().contains("DEFAULT"));
 
     harness.key(KeyCode::Tab);
     let text = harness.draw();
     assert!(text.contains("PLAN"), "{text}");
-    assert!(!text.contains("BUILD"), "{text}");
+    assert!(!text.contains("DEFAULT"), "{text}");
+
+    harness.key(KeyCode::Tab);
+    let text = harness.draw();
+    assert!(text.contains("AUTO"), "{text}");
+    assert!(!text.contains("PLAN"), "{text}");
+
+    harness.key(KeyCode::Tab);
+    let text = harness.draw();
+    assert!(text.contains("ASK"), "{text}");
+    assert!(!text.contains("AUTO"), "{text}");
+
+    harness.key(KeyCode::Tab);
+    let text = harness.draw();
+    assert!(text.contains("DEFAULT"), "{text}");
+    assert!(!text.contains("ASK"), "{text}");
 }
 
 #[tokio::test]
@@ -1159,7 +1202,10 @@ async fn two_ctrl_c_presses_quit_while_one_only_asks() {
     harness.ctrl('c');
     let asked = harness.draw();
     assert!(!quit.get(), "one press must not quit");
-    assert!(asked.contains("press ctrl+c again to quit"), "{asked}");
+    assert!(
+        asked.contains(solaris::tui::keymap::FOOTER_HINT),
+        "footer hint should stay visible:\n{asked}"
+    );
 
     harness.ctrl('c');
     assert!(quit.get());
@@ -1177,8 +1223,11 @@ async fn ctrl_c_stops_the_turn_that_is_streaming() {
     let stopped = harness.draw();
 
     assert!(!stopped.contains("generating"), "{stopped}");
-    assert!(stopped.contains("cancelled"), "{stopped}");
     assert!(stopped.contains("hello"), "the prompt stays:\n{stopped}");
+    assert!(
+        stopped.contains(solaris::tui::keymap::FOOTER_HINT),
+        "footer hint should stay visible:\n{stopped}"
+    );
 }
 
 // --------------------------------------------------------------- /connect
@@ -1252,4 +1301,95 @@ fn the_second_provider_row_opens_its_api_key_step() {
     let text = harness.draw();
     assert!(text.contains("Connect OpenCode Go"), "{text}");
     assert!(text.contains("Paste your API key:"), "{text}");
+}
+
+struct QuestionBackend;
+
+#[async_trait::async_trait]
+impl ModelConnector for QuestionBackend {
+    async fn model_client(
+        self: std::sync::Arc<Self>,
+    ) -> Result<solaris_agent::ModelClient, solaris_agent::BackendError> {
+        Ok(test_support::client(self.capabilities(), move |request| {
+            let fixture = std::sync::Arc::clone(&self);
+            async move { fixture.respond(request).await }
+        }))
+    }
+
+    fn label(&self) -> &str {
+        "question"
+    }
+}
+
+impl QuestionBackend {
+    async fn respond(&self, request: TurnRequest) -> Result<AgentEventStream, BackendError> {
+        let answered = request
+            .history
+            .iter()
+            .any(|message| message.tool_results().next().is_some());
+        let event = if answered {
+            AgentEvent::TextDelta("Got your project goal.".into())
+        } else {
+            AgentEvent::ToolCall(ToolCall::new(
+                "ask-1",
+                "question",
+                serde_json::json!({
+                    "questions": [{
+                        "id": "goal",
+                        "header": "Project Goal",
+                        "question": "What is the main goal for this project?",
+                        "options": [
+                            {"id": "daily", "label": "Personal daily use", "description": "Fast startup and ergonomics."},
+                            {"id": "oss", "label": "Open source release", "description": "Cross-platform docs and polish."}
+                        ],
+                        "multiple": false,
+                        "allow_custom": true
+                    }]
+                }),
+            ))
+        };
+        Ok(Box::pin(futures::stream::iter(vec![
+            event,
+            AgentEvent::TurnComplete {
+                usage: Usage::new(2, 1),
+                cost_usd: 0.0,
+            },
+        ])))
+    }
+}
+
+#[tokio::test]
+async fn question_panel_replaces_the_editor_without_opening_an_overlay() {
+    let mut harness = Harness::with_backend(Arc::new(QuestionBackend));
+    harness.type_str("plan");
+    harness.key(KeyCode::Enter);
+
+    let text = harness.settle_on("Personal daily use").await;
+    assert!(
+        !harness.tui.overlay_flag().get(),
+        "questions must not open a modal overlay"
+    );
+    assert!(text.contains("Project Goal"), "{text}");
+    assert!(text.contains("1. Personal daily use"), "{text}");
+    assert!(text.contains("3. Type something."), "{text}");
+    assert!(
+        !text.contains("Ask anything"),
+        "question panel must replace the prompt editor:\n{text}"
+    );
+    assert!(
+        !text.contains("DEFAULT") && !text.contains("上下文"),
+        "question panel must also hide the status footer:\n{text}"
+    );
+
+    harness.key(KeyCode::Enter);
+    let done = harness.settle_turn("Got your project goal.").await;
+    assert!(done.contains("Got your project goal."), "{done}");
+    assert!(
+        !done.contains("Type something."),
+        "panel should close:\n{done}"
+    );
+    assert!(
+        done.contains("Ask anything") && done.contains("DEFAULT"),
+        "editor and footer should return once the question is answered:\n{done}"
+    );
 }

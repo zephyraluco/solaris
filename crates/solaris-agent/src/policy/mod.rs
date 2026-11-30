@@ -66,7 +66,7 @@ fn matches(pattern: &str, text: &str) -> bool {
 }
 
 fn path_rule_matches(tool: &str, pattern: &str, resource: &str) -> bool {
-    if tool == "bash" {
+    if matches!(tool, "bash" | "powershell" | "cmd") {
         return matches(pattern, resource);
     }
     let environment = solaris_tools::environment::ExecutionEnvironment;
@@ -92,6 +92,11 @@ impl Approver for PolicyApprover {
             return Approval::Denied;
         }
         if self.rules.is_empty() {
+            // `question` is an interactive user prompt rather than a workspace
+            // side effect, so it runs directly unless an explicit rule overrides it.
+            if call.name == "question" {
+                return Approval::Approved;
+            }
             return if self.profile == PolicyProfile::Trusted
                 || (self.profile == PolicyProfile::Ask && !read_only)
             {
@@ -100,7 +105,7 @@ impl Approver for PolicyApprover {
                 Approval::Approved
             };
         }
-        let resource = if call.name == "bash" {
+        let resource = if matches!(call.name.as_str(), "bash" | "powershell" | "cmd") {
             // Shells consume command text, not path. Extra ignored arguments
             // must never change which command permission rule applies.
             let Some(command) = call.input["command"].as_str() else {
@@ -141,15 +146,15 @@ impl Approver for PolicyApprover {
                     && path_rule_matches(&call.name, &rule.resource, &resource)
             })
             .map(|r| r.effect)
-            .unwrap_or(
-                if self.profile == PolicyProfile::Trusted
-                    || (self.profile == PolicyProfile::Ask && !read_only)
-                {
-                    PermissionEffect::Ask
-                } else {
-                    PermissionEffect::Allow
-                },
-            );
+            .unwrap_or(if call.name == "question" {
+                PermissionEffect::Allow
+            } else if self.profile == PolicyProfile::Trusted
+                || (self.profile == PolicyProfile::Ask && !read_only)
+            {
+                PermissionEffect::Ask
+            } else {
+                PermissionEffect::Allow
+            });
         match effect {
             PermissionEffect::Allow => Approval::Approved,
             PermissionEffect::Deny => Approval::Denied,
@@ -414,8 +419,7 @@ mod tests {
     #[tokio::test]
     async fn shell_command_rules_cannot_be_bypassed_by_ignored_path_fields() {
         use std::sync::atomic::{AtomicUsize, Ordering};
-        {
-            let name = "bash";
+        for name in ["bash", "powershell", "cmd"] {
             for effect in [PermissionEffect::Deny, PermissionEffect::Ask] {
                 let called = Arc::new(AtomicUsize::new(0));
                 let observed = Arc::clone(&called);
@@ -470,8 +474,7 @@ mod tests {
             .expect("cwd")
             .canonicalize()
             .expect("canonical cwd");
-        {
-            let name = "bash";
+        for name in ["bash", "powershell", "cmd"] {
             let policy = PolicyApprover {
                 profile: PolicyProfile::Trusted,
                 cwd: cwd.clone(),

@@ -18,11 +18,15 @@ impl App {
         self.notifications.info("cancelled");
     }
 
-    pub(super) fn toggle_mode(&mut self) {
-        self.config.mode = self.config.mode.next();
+    pub(super) fn set_mode(&mut self, mode: Mode) {
+        self.config.mode = mode;
         self.persist_settings();
         self.notifications
             .info(format!("{} mode", self.config.mode.label()));
+    }
+
+    pub(super) fn toggle_mode(&mut self) {
+        self.set_mode(self.config.mode.next());
     }
 
     pub(super) fn cycle_theme(&mut self) {
@@ -35,14 +39,10 @@ impl App {
         self.config.theme = theme.name.clone();
         self.persist_settings();
         self.theme = theme;
-        self.editor.set_styles(editor_styles(&self.theme));
         self.selection
             .borrow_mut()
             .set_style(self.theme.selection_fg, self.theme.selection_bg);
-        self.transcript.invalidate();
-        if let Some(flow) = self.inline.as_mut() {
-            flow.set_theme(&self.theme);
-        }
+        self.session_page.set_theme(&self.theme);
         self.notifications
             .info(format!("theme: {}", self.config.theme));
     }
@@ -91,13 +91,14 @@ impl App {
         // A fresh prompt is the natural point to drop stale banners.
         self.notifications.clear();
 
+        // Persist every submitted prompt and slash command in global history.
+        self.session_page.bottom.editor_mut().push_history(&trimmed);
+        self.persist_history();
+
         if let Some(command) = parse_slash_command(&trimmed) {
             self.execute_command(command);
             return;
         }
-
-        // Only real prompts count as activity, not slash commands.
-        self.record_activity(&trimmed);
 
         if self.session.is_streaming() {
             self.steer(trimmed);
@@ -169,7 +170,17 @@ impl App {
                     self.set_model(args);
                 }
             }
-            "mode" => self.toggle_mode(),
+            "mode" => {
+                if args.is_empty() {
+                    self.toggle_mode();
+                } else if let Some(mode) = Mode::parse(args) {
+                    self.set_mode(mode);
+                } else {
+                    self.notifications.error(format!(
+                        "unknown mode `{args}` — expected default, plan, auto, or ask"
+                    ));
+                }
+            }
             "clear" => self.open_clear_confirm(),
             "compact" => self.compact_now(),
             "queue" => self.queue_follow_up(args),

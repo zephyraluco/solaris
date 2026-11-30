@@ -213,7 +213,7 @@ impl TextDocument {
             (b, a)
         };
         let mut lines = Vec::new();
-        for row in start.0..=end.0 {
+        for (row, line) in self.rows.iter().enumerate().take(end.0 + 1).skip(start.0) {
             let from = if row == start.0 { start.1 } else { 0 };
             let to = if row == end.0 {
                 end.1.saturating_add(end.2)
@@ -222,7 +222,7 @@ impl TextDocument {
             };
             let mut text = String::new();
             let mut column = 0u16;
-            for grapheme in self.rows[row].text.graphemes(true) {
+            for grapheme in line.text.graphemes(true) {
                 let width = UnicodeWidthStr::width(grapheme) as u16;
                 if column >= from && column < to {
                     text.push_str(grapheme);

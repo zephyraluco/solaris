@@ -14,22 +14,10 @@ impl App {
             DialogMessage::Cancelled => {}
             DialogMessage::Theme(name) => self.set_theme(&name),
             DialogMessage::Session(id) => self.switch_session(&id, false),
-            DialogMessage::Command(text) => self.submit(text),
             DialogMessage::Confirm {
-                action: ConfirmAction::RunTool,
+                action: ConfirmAction::RunTool(id),
                 accepted,
-            } => {
-                // The loop is still waiting on this answer, so it is sent even
-                // when the prompt was dismissed: a denial is a real answer.
-                if let Some(reply) = self.pending_approvals.pop_front() {
-                    let answer = if accepted {
-                        Approval::Approved
-                    } else {
-                        Approval::Denied
-                    };
-                    let _ = reply.send(answer);
-                }
-            }
+            } => self.resolve_approval(id, accepted),
             DialogMessage::Confirm {
                 action: ConfirmAction::ClearTranscript,
                 accepted: true,
@@ -49,6 +37,20 @@ impl App {
         self.overlay_queue.borrow_mut().push((component, options));
     }
 
+    pub(super) fn resolve_approval(&mut self, id: u64, accepted: bool) {
+        self.session_page.bottom.remove_approval(id);
+        // The loop is still waiting on this answer, so it is sent even when
+        // the prompt was dismissed: a denial is a real answer.
+        if let Some(reply) = self.pending_approvals.remove(&id) {
+            let answer = if accepted {
+                Approval::Approved
+            } else {
+                Approval::Denied
+            };
+            let _ = reply.send(answer);
+        }
+    }
+
     /// Answer a call the loop is waiting on.
     ///
     /// The policy layer has already decided this call needs confirmation,
@@ -56,18 +58,16 @@ impl App {
     pub(super) fn request_approval(&mut self, request: ApprovalRequest) {
         let ApprovalRequest { call, reply } = request;
 
-        self.pending_approvals.push_back(reply);
-        let dialog = ConfirmDialog::new(
-            format!("Run {}?", call.name),
+        let id = self.next_approval_id;
+        self.next_approval_id = self.next_approval_id.wrapping_add(1);
+        self.pending_approvals.insert(id, reply);
+        let panel = crate::tui::containers::ApprovalPanel::new(
+            id,
+            &call.name,
             describe_call(&call),
-            ConfirmAction::RunTool,
             &self.theme,
-            self.dialog_tx.clone(),
         );
-        self.push_overlay(
-            Box::new(dialog),
-            OverlayOptions::centered().width(SizeValue::Percent(64)),
-        );
+        self.session_page.bottom.push_approval(panel);
     }
 
     pub(super) fn open_help(&mut self) {
@@ -87,7 +87,7 @@ impl App {
         );
     }
 
-    /// Show the skills this session found, and where each one lives.
+    /// Open the inline `/skills` picker in `BottomDock`.
     pub(super) fn open_skills(&mut self) {
         if self.resources.skills.is_empty() {
             self.notifications
@@ -95,20 +95,11 @@ impl App {
             return;
         }
 
-        let lines = skills_lines(&self.resources.skills, &self.theme);
-        let dialog = TextDialog::new(
-            "Skills",
-            "↑↓ scroll · enter or esc closes",
-            lines,
-            &self.theme,
-            self.dialog_tx.clone(),
-        );
-        self.push_overlay(
-            Box::new(dialog),
-            OverlayOptions::centered()
-                .width(SizeValue::Percent(74))
-                .max_height(SizeValue::Percent(85)),
-        );
+        let picker = crate::tui::skill::SkillPicker::new(&self.theme, &self.resources.skills);
+        self.session_page
+            .bottom
+            .set_inline(Some(Inline::Skill(picker)));
+        self.notifications.clear();
     }
 
     pub(super) fn open_stats(&mut self) {
@@ -178,6 +169,10 @@ impl App {
         }
 
         let name = name.chars().take(24).collect::<String>();
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_millis() as u64)
+            .unwrap_or(0);
         self.buddy.soul = Some(Soul::new(
             name.clone(),
             self.buddy
@@ -185,7 +180,7 @@ impl App {
                 .as_ref()
                 .map(|soul| soul.personality.clone())
                 .unwrap_or_default(),
-            recent::now_ms(),
+            now_ms,
         ));
         self.persist_buddy();
         self.notifications.info(format!(
@@ -194,33 +189,12 @@ impl App {
         ));
     }
 
-    pub(super) fn open_palette(&mut self) {
-        let items = commands::palette_items();
-        let count = items.len();
-        let dialog = SelectDialog::new(
-            "Commands",
-            HINT_SELECT,
-            items,
-            &self.theme,
-            self.dialog_tx.clone(),
-            |value| DialogMessage::Command(format!("/{value}")),
-        )
-        .label("Select a command:");
-        self.push_overlay(
-            Box::new(dialog),
-            OverlayOptions::centered()
-                .width(SizeValue::Percent(72))
-                .height(SizeValue::Cells(SelectDialog::height_for(count))),
-        );
-    }
-
     pub(super) fn open_theme_dialog(&mut self) {
         let current = self.config.theme.clone();
         let items = Theme::NAMES
             .iter()
             .map(|name| SelectItem::new(*name, *name).description(theme_description(name)))
             .collect::<Vec<_>>();
-        let count = Theme::NAMES.len();
         let dialog = SelectDialog::new(
             "Theme",
             HINT_SELECT,
@@ -233,9 +207,7 @@ impl App {
         .selected(&current);
         self.push_overlay(
             Box::new(dialog),
-            OverlayOptions::centered()
-                .width(SizeValue::Percent(50))
-                .height(SizeValue::Cells(SelectDialog::height_for(count))),
+            OverlayOptions::centered().width(SizeValue::Percent(50)),
         );
     }
 
@@ -250,9 +222,7 @@ impl App {
         );
         self.push_overlay(
             Box::new(dialog),
-            OverlayOptions::centered()
-                .width(SizeValue::Percent(50))
-                .height(SizeValue::Cells(ConfirmDialog::height_for(body, 60))),
+            OverlayOptions::centered().width(SizeValue::Percent(50)),
         );
     }
 

@@ -17,8 +17,8 @@ pub(super) fn print_config(startup: &Startup) -> Result<()> {
         auth_path,
         buddy,
         buddy_path,
-        recent,
-        recent_path,
+        history,
+        settings,
         ..
     } = startup;
     let skills = &resources.skills;
@@ -36,6 +36,16 @@ pub(super) fn print_config(startup: &Startup) -> Result<()> {
             .selected_names(default_tool_names(config.mode), tools)
             .join(", ")
     );
+    if let Some(shell_path) = std::env::var_os("SOLARIS_SHELL_PATH")
+        .filter(|value| !value.is_empty())
+        .map(|value| value.to_string_lossy().into_owned())
+        .or_else(|| settings.shell_path.clone())
+    {
+        println!("shell path: {shell_path}");
+    }
+    if let Some(prefix) = &settings.shell_command_prefix {
+        println!("shell command prefix: {prefix}");
+    }
     println!(
         "skills: {}",
         if skills.is_empty() {
@@ -97,24 +107,7 @@ pub(super) fn print_config(startup: &Startup) -> Result<()> {
         Some(path) => println!("companion: {}", path.display()),
         None => println!("companion: (unsaved — no config directory)"),
     }
-    match recent_path {
-        Some(path) => println!("recent activity: {}", path.display()),
-        None => println!("recent activity: (unsaved — no config directory)"),
-    }
-    println!(
-        "recent prompts: {}",
-        if recent.is_empty() {
-            "none".to_string()
-        } else {
-            recent
-                .entries()
-                .iter()
-                .map(|entry| entry.label.as_str())
-                .collect::<Vec<_>>()
-                .join(" | ")
-        }
-    );
-    println!("tip: {}", tips::select(recent.len()).content);
+    println!("tip: {}", tips::select(history.len()).content);
     Ok(())
 }
 

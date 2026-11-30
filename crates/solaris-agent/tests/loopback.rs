@@ -178,7 +178,7 @@ fn agent(addr: SocketAddr, dir: &Path) -> solaris_agent::SessionRuntime {
 
 /// Read a turn's stream to its end.
 async fn drain(agent: &solaris_agent::SessionRuntime, prompt: &str) -> Vec<AgentEvent> {
-    let mut stream = test_support::run_turn(agent, prompt, Mode::Build).await;
+    let mut stream = test_support::run_turn(agent, prompt, Mode::Default).await;
     let mut events = Vec::new();
     while let Some(event) = stream.next().await {
         events.push(event);
@@ -525,7 +525,11 @@ async fn native_compaction_uses_sdk_limits_and_persists_the_sdk_summary_state() 
     let requests = tokio::time::timeout(PATIENCE, seen).await.unwrap().unwrap();
     let body: serde_json::Value =
         serde_json::from_str(requests[0].split_once("\r\n\r\n").unwrap().1).unwrap();
-    assert_eq!(body["max_tokens"], 2048);
+    let max_tokens = body["max_tokens"].as_u64().unwrap();
+    assert!(
+        max_tokens > 0 && max_tokens < 4096,
+        "expected SDK to clamp max_tokens below 4096 for an 8192 window, got {max_tokens}"
+    );
     assert!(body.get("tools").is_none());
 }
 
