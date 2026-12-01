@@ -2,6 +2,7 @@
 name = "solaris-provider"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 description = "Provider catalogue, credentials and platform resolution for solaris"
 
@@ -10,23 +11,21 @@ workspace = true
 
 [dependencies]
 rig-core.workspace = true
-rig-reqwest = { version = "0.47", default-features = false, features = ["rustls"] }
+rig-reqwest.workspace = true
 solaris-types = { workspace = true }
-tempfile = "3"
+tempfile = { workspace = true }
 solaris-backend = { workspace = true }
 async-trait = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["net", "io-util"] }
-reqwest = { version = "0.13", default-features = false, features = ["json", "rustls", "system-proxy", "form"] }
-sha2 = "0.10"
+reqwest = { workspace = true, features = ["json", "form"] }
+sha2 = { workspace = true }
 
 [dev-dependencies]
-rig-memory = "0.47"
-solaris-agent = { workspace = true, features = ["test-utils"] }
 solaris-backend = { workspace = true, features = ["test-utils"] }
-base64 = "0.22"
+base64 = { workspace = true }
 url = "2"
 rig-core = { workspace = true, features = ["test-utils"] }
 futures = { workspace = true }

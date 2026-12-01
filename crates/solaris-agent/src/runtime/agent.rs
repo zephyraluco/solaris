@@ -770,6 +770,7 @@ impl std::fmt::Debug for Agent {
             .finish()
     }
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;

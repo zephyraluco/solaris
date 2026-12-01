@@ -2,6 +2,7 @@
 name = "solaris"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 description = "solaris terminal AI assistant"
 
@@ -13,7 +14,7 @@ path = "src/main.rs"
 workspace = true
 
 [dependencies]
-base64 = "0.22"
+base64 = { workspace = true }
 agent-client-protocol = { version = "5.4.0", features = ["stdio"] }
 solaris-mcp = { workspace = true }
 unicode-segmentation = { workspace = true }
@@ -38,9 +39,7 @@ arboard = { version = "3", default-features = false }
 [dev-dependencies]
 solaris-agent = { workspace = true, features = ["test-utils"] }
 rig-core.workspace = true
-rig-memory = "0.47"
-solaris-backend = { workspace = true, features = ["test-utils"] }
-tempfile = "3"
+tempfile = { workspace = true }
 # The test suites implement `ModelConnector` for their own local fake backend.
 async-trait = { workspace = true }
 # A tool call carries JSON arguments, so the tests build them.

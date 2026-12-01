@@ -239,8 +239,10 @@ impl crate::ModelSource for RefreshingModels {
 mod tests {
     use super::*;
     use crate::CredentialSource;
-    use crate::test_support::TurnRequest;
-    use solaris_agent::AgentEventStream;
+    use rig_core::completion::{CompletionRequest, CompletionResponse, Usage};
+    use rig_core::effect::{Answered, EffectId, EffectKind, FamilyDescriptor, HandlerDescriptor, family};
+    use rig_core::message::{Message, Origin};
+    use rig_core::serve::{Dispatch, Reply, Serve};
     use std::sync::Mutex as StdMutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -257,30 +259,62 @@ mod tests {
         token: String,
         calls: Arc<StdMutex<Vec<String>>>,
     }
+    struct RecordingHandler {
+        token: String,
+        calls: Arc<StdMutex<Vec<String>>>,
+    }
+    impl Serve for RecordingHandler {
+        type Family = family::Completion;
+        fn descriptor(&self) -> HandlerDescriptor {
+            HandlerDescriptor {
+                key: "model:test".into(),
+                family: FamilyDescriptor::Completion {
+                    model: "model".into(),
+                    capabilities: Default::default(),
+                },
+                layers: Vec::new(),
+            }
+        }
+        async fn serve(&self, _: EffectKind, _: Dispatch) -> Reply {
+            self.calls.lock().expect("calls").push(self.token.clone());
+            Reply::Outcome(Ok(Answered::Completion(Arc::new(CompletionResponse::new(
+                Vec::new(),
+                Usage::new(),
+                Origin::new("test", "test", "model"),
+                serde_json::Value::Null,
+            )))))
+        }
+    }
     #[async_trait]
     impl ModelConnector for Recording {
         async fn model_client(
             self: std::sync::Arc<Self>,
         ) -> Result<solaris_backend::ModelClient, solaris_backend::BackendError> {
-            Ok(crate::test_support::client(
-                self.capabilities(),
-                move |request| {
-                    let fixture = std::sync::Arc::clone(&self);
-                    async move { fixture.respond(request).await }
+            Ok(solaris_backend::ModelClient::from_handler(
+                RecordingHandler {
+                    token: self.token.clone(),
+                    calls: Arc::clone(&self.calls),
                 },
+                self.capabilities(),
             ))
         }
     }
-    impl Recording {
-        async fn respond(&self, _: TurnRequest) -> Result<AgentEventStream, BackendError> {
-            self.calls.lock().expect("calls").push(self.token.clone());
-            Ok(Box::pin(futures::stream::iter([
-                solaris_agent::AgentEvent::TurnComplete {
-                    usage: Default::default(),
-                    cost_usd: 0.0,
+
+    async fn send(backend: Arc<dyn ModelConnector>) -> Result<(), BackendError> {
+        let client = backend.model_client().await?;
+        let request = CompletionRequest::new(Message::user("hello"));
+        let outcome = client
+            .serve(
+                EffectKind::Completion {
+                    request: Arc::new(request),
+                    stream: true,
                 },
-            ])))
-        }
+                Dispatch::new(EffectId::from_raw(0), true),
+            )
+            .await
+            .into_outcome()
+            .await;
+        outcome.map(|_| ()).map_err(|e| BackendError::new(e.message))
     }
 
     fn setup(path: PathBuf, refresh: Refresh) -> (Arc<Credentials>, Arc<StdMutex<Vec<String>>>) {
@@ -312,9 +346,6 @@ mod tests {
             Arc::new(Credentials::new(auth, Some(path), factory, refresh)),
             calls,
         )
-    }
-    fn request() -> TurnRequest {
-        TurnRequest::new(vec![rig_core::message::Message::user("prompt")])
     }
 
     #[tokio::test]
@@ -366,12 +397,9 @@ mod tests {
         shared.initial.save(&path).expect("original credentials");
         let parent = shared.choice("parent");
         let child = shared.choice("child");
-        let (one, two) = tokio::join!(
-            crate::native_request::request(parent.backend, request()),
-            crate::native_request::request(child.backend, request())
-        );
-        drop(one.expect("parent request"));
-        drop(two.expect("child request"));
+        let (one, two) = tokio::join!(send(parent.backend), send(child.backend));
+        one.expect("parent request");
+        two.expect("child request");
         assert_eq!(count.load(Ordering::SeqCst), 1);
         assert_eq!(*calls.lock().expect("calls"), vec!["fresh", "fresh"]);
         let persisted =
@@ -406,11 +434,7 @@ mod tests {
         });
         let (shared, calls) = setup(directory.path().join("auth.json"), refresh);
         let backend = shared.choice("model").backend;
-        drop(
-            crate::native_request::request(Arc::clone(&backend), request())
-                .await
-                .expect("first prompt"),
-        );
+        send(Arc::clone(&backend)).await.expect("first prompt");
         let mut state = shared.current.lock().await;
         let mut expired = state.auth.credential("openai").expect("credential").clone();
         if let Credential::ChatGpt { expires_at, .. } = &mut expired {
@@ -418,11 +442,7 @@ mod tests {
         }
         state.auth.store("openai", expired);
         drop(state);
-        drop(
-            crate::native_request::request(Arc::clone(&backend), request())
-                .await
-                .expect("second prompt"),
-        );
+        send(Arc::clone(&backend)).await.expect("second prompt");
         assert_eq!(*calls.lock().expect("calls"), vec!["fresh-1", "fresh-2"]);
         assert_eq!(count.load(Ordering::SeqCst), 2);
     }
@@ -437,8 +457,7 @@ mod tests {
         );
         shared.initial.save(&path).expect("original credentials");
         let before = std::fs::read(&path).expect("before");
-        let result =
-            crate::native_request::request(shared.choice("model").backend, request()).await;
+        let result = send(shared.choice("model").backend).await;
         assert!(matches!(result, Err(error) if error.to_string().contains("refresh rejected")));
         assert!(calls.lock().expect("calls").is_empty());
         assert_eq!(std::fs::read(path).expect("after"), before);
@@ -459,18 +478,10 @@ mod tests {
             }),
         );
         let backend = shared.choice("model").backend;
-        assert!(
-            crate::native_request::request(Arc::clone(&backend), request())
-                .await
-                .is_err()
-        );
+        assert!(send(Arc::clone(&backend)).await.is_err());
         assert!(calls.lock().expect("calls").is_empty());
         std::fs::remove_dir(&path).expect("restore storage");
-        drop(
-            crate::native_request::request(Arc::clone(&backend), request())
-                .await
-                .expect("retry saved token"),
-        );
+        send(Arc::clone(&backend)).await.expect("retry saved token");
         assert_eq!(count.load(Ordering::SeqCst), 1);
         assert_eq!(*calls.lock().expect("calls"), vec!["rotated"]);
         assert!(AuthStore::from_json(&std::fs::read_to_string(path).expect("saved")).is_ok());
@@ -487,11 +498,9 @@ mod tests {
         owned.initial.store("openai", credential("valid", u64::MAX));
         owned.current.get_mut().auth = owned.initial.clone();
         owned.path = None;
-        drop(
-            crate::native_request::request(shared.choice("model").backend, request())
-                .await
-                .expect("valid request"),
-        );
+        send(shared.choice("model").backend)
+            .await
+            .expect("valid request");
         assert_eq!(*calls.lock().expect("calls"), vec!["valid"]);
     }
 }

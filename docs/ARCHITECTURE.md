@@ -4,7 +4,7 @@
 
 ## 1. 模块与依赖
 
-Cargo workspace 包含八个 crate，使用 Rust edition 2024，核心 crate 的最低 Rust 版本为 1.97.1。生产代码依赖方向如下；测试依赖不计入图中。
+Cargo workspace 包含八个 crate，使用 Rust edition 2024，在根 `Cargo.toml` 统一声明 `rust-version = "1.97.1"` 与共享外部依赖（`rig-*`、`reqwest`、`tempfile`、`sha2`、`base64` 等）。生产代码依赖方向如下；底层 crate（`solaris-backend`、`solaris-provider`）的测试同样自包含，不反向依赖上层 `solaris-agent`。
 
 ```mermaid
 graph TD
@@ -25,14 +25,14 @@ graph TD
 
 | Crate | 职责 | 主要入口 |
 | --- | --- | --- |
-| `solaris` | CLI、TUI、ACP 适配与共享会话组装 | `main.rs`、`application/`、`cli/`、`tui/`、`acp/` |
+| `solaris` | CLI、TUI、ACP 适配、桌面宿主线程与共享会话组装 | `main.rs`、`application/`、`desktop/`、`cli/`、`tui/`、`acp/` |
 | `solaris-provider` | 连接预设、用户端点、官方模型事实解析、凭据存储与刷新、远程模型列表 | `config.rs`、`selection.rs`、`credentials/`、`discovery.rs` |
-| `solaris-backend` | Rig 原生模型连接、协议选择、HTTP 策略、有限重试、请求用量与消息边界转换 | `lib.rs`、`connection.rs`、`client.rs`、`request.rs` |
+| `solaris-backend` | Rig 原生模型连接、协议选择、HTTP 策略与连接池复用、有限重试、请求用量转换 | `lib.rs`、`connection.rs`、`client.rs`、`request.rs`、`http.rs` |
 | `solaris-agent` | 会话入口、SDK 执行器集成、审批、任务调度、队列、压缩、子代理、持久化 | `runtime/`、`execution/`、`policy/`、`context/`、`tasks/`、`storage/` |
-| `solaris-tools` | 工具注册与选择、Bash 执行环境、文件操作、搜索、输出截断与变更记录 | `lib.rs`、`environment.rs`、`runner.rs`、`tools/` |
-| `solaris-mcp` | MCP 连接、发现、资源与提示词操作、工具适配 | `lib.rs` |
-| `solaris-tui` | 组件、布局、输入、浮层、主题、终端生命周期 | `lib.rs` |
-| `solaris-types` | 工具声明/调用/结果、能力状态、附件、截断与变更等共享数据 | `lib.rs` |
+| `solaris-tools` | 工具注册与选择、跨平台 Shell 执行环境、文件操作、搜索、输出截断与变更记录 | `lib.rs`、`environment.rs`、`runner.rs`、`tools/` |
+| `solaris-mcp` | MCP 并发连接、工具发现、资源与提示词操作、工具适配 | `lib.rs`、`config.rs`、`transport.rs`、`adapter.rs` |
+| `solaris-tui` | 增量文本选择文档、组件、布局、输入、浮层、主题、终端生命周期 | `lib.rs`、`document.rs`、`selection.rs`、`components/` |
+| `solaris-types` | 工具声明/调用/结果、能力状态、附件、截断与交互提问等共享数据 | `lib.rs`、`tool.rs`、`question.rs` |
 
 应用负责组装：选择 provider、准备 agent 后端配置、建立 MCP 连接并显式注册工具。agent 不依赖 provider 或应用；MCP 不修改工具注册表。TUI 框架不承担模型执行和会话策略。
 
@@ -45,7 +45,7 @@ graph TD
 
 ## 2. Rig 与 Solaris 的责任边界
 
-模型与执行使用官方 `rig-core`、`rig-reqwest`、`rig-agent` 和 `rig-memory` 0.46.0，没有项目内 vendor 副本。
+模型与执行使用官方 `rig-core`、`rig-reqwest`、`rig-agent` 和 `rig-memory` 0.47，没有项目内 vendor 副本。
 
 | 能力 | 实现归属 |
 | --- | --- |
@@ -74,9 +74,9 @@ Solaris 只保留一个生产模型入口：`ModelConnector::model_client()` 返
 
 ### 认证和请求
 
-API 凭据与订阅凭据分开管理。ChatGPT 浏览器认证和令牌交换使用官方 Authenticator；Solaris 负责交互期限、持久化和共享刷新协调。父子连接共享刷新状态，轮换令牌保存失败时保留新令牌并重试保存。自定义端点不能接收订阅令牌。
+API 凭据与订阅凭据分开管理。ChatGPT 浏览器认证和令牌交换使用官方 `rig_core::providers::auth` 与 `providers::chatgpt::auth` 中的 Authenticator，并复用进程级 `OnceLock<reqwest::Client>`；Solaris 负责交互期限、持久化和共享刷新协调。父子连接共享刷新状态，轮换令牌保存失败时保留新令牌并重试保存。自定义端点不能接收订阅令牌。
 
-后端使用官方模型、方言、ModelAdapter 和 Serve handler。请求策略保留首个内容到达前的有限重试、Retry-After、明确网关拒绝后的兼容修正，以及产品会话头。已收到内容或无法确认可安全重试的载荷后不重放请求。HTTP 连接池复用；Solaris 不自行解析 SSE 或重新实现厂商协议。
+后端使用官方模型、方言、ModelAdapter 和 Serve handler。请求策略保留首个内容到达前的有限重试、Retry-After、明确网关拒绝后的兼容修正，以及产品会话头，HTTP 不可重试的请求构造错误映射为 `rig-http` 的 `Error::permanent`。已收到内容或无法确认可安全重试的载荷后不重放请求。模型后端通过 `OnceLock<reqwest::Client>` 进程级复用连接池与 TLS 配置；Solaris 不自行解析 SSE 或重新实现厂商协议。
 
 ## 4. 会话执行与安全边界
 
@@ -127,7 +127,7 @@ agent 内部职责按目录组织：
 | 目录 | 职责 |
 | --- | --- |
 | `runtime/` | 会话构造、命令处理、事件、队列和状态投影 |
-| `execution/` | Rig hook/handler、固定请求快照、工具桥接和执行连接 |
+| `execution/` | Rig hook/handler、固定请求快照、压缩协调（`compaction.rs`）、工具桥接和执行连接 |
 | `policy/` | 权限、审批、权限规则与执行设置 |
 | `context/` | 提示词资源、技能、请求估算和压缩策略 |
 | `tasks/` | 前后台子代理、并发、取消和结果交付 |
@@ -149,7 +149,7 @@ SQLite journal 保存产品事件、工具意图、模型选择、请求用量�
 
 持久 memory 使用检查点包装器：先向 SQLite 记录待提交的日志范围与摘要，再由原生 Store 执行带游标校验的写入，最后确认提交。恢复时根据已存在的日志字节确认或中止未完成检查点，不补写消息、不执行工具。原子事务不跨越两种存储。
 
-当前会话 schema 为 6；接受新数据库，并从 schema 4/5 增加任务、通知及输入表，其他版本明确拒绝。产品事件和会话序号在同一 SQLite 事务内提交，成功后才发布。保存失败的诊断事件 `sequence` 为 null，不冒充已持久化事件。
+当前会话 schema 为 6；接受新数据库，并从 schema 4/5 增加任务、通知及输入表，其他版本明确拒绝。SQLite 开启 `WAL` 模式并配置 `PRAGMA synchronous=NORMAL`，在保障进程崩溃安全的同时避免单条事件写入的同步 fsync 阻塞。产品事件和会话序号在同一 SQLite 事务内提交，成功后才发布。保存失败的诊断事件 `sequence` 为 null，不冒充已持久化事件。
 
 新产品事件以 `RuntimeEvent` 完整保存会话、执行标识、序号及已接受提示词。提示词元数据保证快照读取与新请求交错时，后续补读仍能恢复正确轮次。`SessionJournal::history()` 在同一读事务中取得展示记录和水位；`subscribe_from()` 先订阅再按水位补读，过滤重复并检查连续性。持久会话从带序号索引的记录分页补读；临时会话使用有限环形缓存，缓存过期时明确要求重新同步，不静默跳过；TUI 阻止向已失效订阅发送新提示词，用户可取消当前工作并通过 /clear 重建订阅。清空展示须等待 Runtime 成功确认，失败保留原转录。分叉复制事件水位并重绑定会话身份，后续执行标识与历史不冲突。
 
@@ -159,15 +159,15 @@ SQLite journal 保存产品事件、工具意图、模型选择、请求用量�
 
 ### 上下文投影
 
-`context/projection.rs` 使用官方 `Prepared`、`RequestStart`、`Anchor` 与 `next_request_tokens` 计算当前请求占用。它引用 SDK 活动历史的共享原生消息，只计算投影，不另写一份模型历史。
+`context/projection.rs` 使用官方 `rig_memory::Anchor` 与 `HeuristicTokenCounter` 计算当前请求占用。它引用 SDK 活动历史的共享原生消息，只计算投影，不另写一份模型历史。
 
-可复用的请求锚点使用实测用量加其后新增内容的估算；模型、提示词、工具集合或历史变化会使旧锚点失效。工具变化重算当前工作视图，UI 和预算读取同一计算结果。每次调用固定 `RequestSnapshot`，模型连接、请求头及工具声明一致；SDK 注册、请求工具集和参数校验使用准备好的工具规格，结算使用该请求保留的计量头。恢复后的会话重新估算，不用累计账单代替单次请求上下文。
+可复用的请求锚点基于 `Projection::sync` 的前缀一致性保证，使用实测用量加其后新增内容的估算；模型、提示词、工具集合或历史非追加变化会使旧锚点失效。工具变化重算当前工作视图，UI 和预算读取同一计算结果。每次调用固定 `RequestSnapshot`，模型连接、请求头及工具声明一致；SDK 注册、请求工具集和参数校验使用准备好的工具规格，结算使用该请求保留的计量头。恢复后的会话重新估算，不用累计账单代替单次请求上下文。
 
 规则和技能加载时准备模型可见路径。资源与工具估算输入在内存中缓存，查询上下文不读文件、不启动 Bash、不重建提示词。应用重载资源在后台串行准备，空闲边界发布。
 
 ### 压缩
 
-压缩使用官方清理策略、合法切点、摘要规划与持久摘要状态。只有有效摘要产生后，清理和摘要才一起提交；失败不会提交半成品。自动压缩可在完整工具批次后的请求边界交接。系统提示词来自当前资源，不混入待摘要消息。摘要是一次真实模型请求，独立计入本会话账本。
+压缩逻辑位于 `execution/compaction.rs`，基于 `rig-memory` 0.47 的纯函数接口（`prepare_compaction`、`serialize_conversation`、`summarization_request`、`turn_prefix_request`、`merge_split_turn`、`summary_text`、`apply_summary`）驱动：在序列化阶段自动截断超长工具结果，历史摘要使用 Solaris 自定义的 `COMPACT_PROMPT` / `UPDATE_COMPACT_PROMPT`（位于 `context/prompt.rs`），当切点拆分当前轮次时额外生成 turn-prefix 摘要并合并。只有全部摘要成功生成后才一次性 splice 并保存；失败不会提交半成品。自动压缩可在完整工具批次后的请求边界交接，系统提示词来自当前资源，不混入待摘要消息；摘要作为真实模型请求独立计入本会话账本。
 
 ### 用量和费用
 
@@ -194,14 +194,14 @@ Jobs 控制运行和取消。并发槽位只覆盖实际模型请求及普通工
 内置文件工具（`read`、`write`、`edit`、`ls`）直接使用 Rust 原生文件系统 API 与原子替换，搜索工具（`grep`、`find`）调用宿主 `PATH` 中的 `rg` 和 `fd`，Shell 工具按宿主平台使用原生命令行环境：
 
 - **Linux/macOS**：`bash` 工具使用系统 `bash -c`，采用原生 POSIX 路径与系统 `PATH`。
-- **Windows**：默认使用 `powershell` 工具，按顺序尝试 `pwsh`（PowerShell 7）→ `powershell`（Windows PowerShell）→ `cmd /C`，使用 `-NoLogo -NoProfile -NonInteractive -Command` 并统一 UTF-8 输出编码；也可通过 `--tools +bash,-powershell` 切换到宿主机 Git Bash（自动探测 `%ProgramFiles%\Git\bin\bash.exe`、`%ProgramFiles(x86)%\Git\bin\bash.exe` 及 `PATH`）或 `--tools +cmd,-powershell` 显式使用 `cmd.exe`。支持通过 `settings.json` 中的 `shell_path`（或环境变量 `SOLARIS_SHELL_PATH`）与 `shell_command_prefix` 自定义壳路径与命令前缀。
+- **Windows**：默认使用 `powershell` 工具，按顺序尝试 `pwsh`（PowerShell 7）→ `powershell`（Windows PowerShell）→ `cmd /C`，使用 `-NoLogo -NoProfile -NonInteractive -Command` 并统一 UTF-8 输出编码；也可通过 `--tools +bash,-powershell` 切换到宿主机 Git Bash（自动探测 `%ProgramFiles%\Git\bin\bash.exe`、`%ProgramFiles(x86)%\Git\bin\bash.exe` 及 `PATH`）或 `--tools +cmd,-powershell` 显式使用 `cmd.exe`。平台探测与命令准备逻辑封装在 `tools/shell/platform.rs`，支持通过 `settings.json` 中的 `shell_path`（或环境变量 `SOLARIS_SHELL_PATH`）与 `shell_command_prefix` 自定义壳路径与命令前缀。
 - **进程**：每次调用建立子进程并捕获 stdout/stderr，不依赖持久交互式终端；取消与超时按平台清理进程树（Unix 进程组，Windows `taskkill /T /F`）。
 - **文件变更**：先校验并发修改与路径规范化，再在同一目录写临时文件并落盘后原子替换，保留哈希及 diff 供审阅和撤销。原子替换不代表业务级回滚。
 - **搜索与输出**：`grep`、`find` 分别调用 `rg`、`fd`；输出按工具策略截断，并通过附件路径保留需要的完整输出。
 
 ## 9. MCP 与展示
 
-`McpManager::connect()` 建立服务器连接并发现工具；应用取得适配器并注册到工具表。资源、资源模板和提示词操作同样映射成工具，经过统一权限、审批和执行策略路径。工具适配器持有连接引用，连接随最后一个持有者释放。单个服务器失败以诊断报告，不替代本地工具执行。
+`solaris-mcp` 按职责拆分为 `config.rs`（配置与状态）、`transport.rs`（Stdio / Streamable HTTP 建连与共享 `OnceLock<reqwest::Client>`）、`adapter.rs`（工具及协议适配器）和 `lib.rs`（`McpManager`）。`McpManager::connect()` 通过 `futures::future::join_all` 并发建立所有配置服务器连接并发现工具（结果按配置名称有序汇总）；应用取得适配器并注册到工具表。资源、资源模板和提示词操作同样映射成工具，经过统一权限、审批和执行策略路径。工具适配器持有连接引用，连接随最后一个持有者释放。单个服务器失败以诊断报告，不替代本地工具执行。
 
 应用层负责命令、对话状态、转录、终端输入与认证交互；`solaris-tui` 提供可复用组件框架。Markdown 使用官方 `tui-markdown` 依赖，并在展示层适配所需样式。流式思考、文本和工具事件由 agent hook 产生，应用维护展示投影，展示数据不作为 SDK 工作历史。
 
@@ -211,9 +211,9 @@ Jobs 控制运行和取消。并发槽位只覆盖实际模型请求及普通工
 
 应用模块按职责分离：`application/session.rs` 管理当前 Runtime 接口、命令回执和带背压的事件订阅；`application/navigation.rs` 在后台串行加载列表、恢复、分叉和历史，使用请求代次拒绝旧结果；`application/connection.rs` 持有认证交互、连接工厂和模型发现状态；`application/resources.rs` 准备与延迟发布资源。
 
-`presentation/session.rs` 是实时与恢复共用的展示 reducer，按会话、执行标识和序号更新，既拒绝重复/异会话事件，也避免迟到结果污染当前轮次；子任务用量携带 Job ID，更新原发起轮次而非恰好活跃的轮次。它不是模型历史。`state::SessionState` 为其组合终端滚动状态；选择、展开、主题等展示状态不进入执行器。`tui/app/session_view.rs`、`tui/view/transcript.rs`、`tui/view/dialogs.rs` 负责应用布局、转录和弹窗；`solaris-tui` 保持不依赖执行或 provider 的通用组件。
+`presentation/session.rs` 是实时与恢复共用的展示 reducer，按会话、执行标识和序号更新，既拒绝重复/异会话事件，也避免迟到结果污染当前轮次；子任务用量携带 Job ID，更新原发起轮次而非恰好活跃的轮次。它不是模型历史。`state::SessionState` 为其组合终端滚动状态；选择、展开、主题等展示状态不进入执行器。`tui/app/session_view.rs`、`tui/view/transcript.rs`（搭配 `transcript/format.rs` 处理轮次元数据与摘要格式化）、`tui/view/dialogs/` 负责应用布局、转录和弹窗；`solaris-tui` 保持不依赖执行或 provider 的通用组件。
 
-转录按轮次内容版本缓存，已完成历史复用排版；活动轮次中的连续 Markdown 片段单独缓存。状态、统计与动画不使正文布局失效，spinner 和子代理活动行独立更新。选择文档按稳定 part ID 共享不可变字素索引，变化的部分重新索引，旧文档仍可供跨更新选区使用。
+转录按轮次内容版本缓存，已完成历史复用排版；活动轮次中的连续 Markdown 片段单独缓存。状态、统计与动画不使正文布局失效，spinner 和子代理活动行独立更新。选择文档（`solaris-tui/src/document.rs`）通过 `Arc<PartPlacement>` 按稳定 part ID 共享不可变字素索引，`with_suffix` 仅对受影响的尾段 part 增量重建索引；字素位置使用连续 `Vec` 索引并通过 `partition_point` 二分查找命中列，旧文档仍可供跨更新选区使用。
 
 终端循环批量读取就绪输入（每轮最多 64 项或 2 ms），每次最多绘制一帧。TUI 通过单一带身份的执行订阅每轮最多消费 128 项，并采用 3 ms 的出队预算；一次更新后再绘制，保留工具、执行边界和事件序号。终态与正文走同一有序入口，不通过输出流 EOF 推断轮次结束。
 
@@ -246,6 +246,6 @@ cargo +1.97.1 check --workspace --all-targets --all-features --locked
 cargo check --workspace --lib --bins --locked
 ```
 
-测试覆盖原生 SDK 请求、流事件、取消、审批、工具参数、费用状态、压缩、恢复与分叉、子代理、认证刷新及 TUI。HTTP 与回调测试使用本地夹具，不依赖真实模型账号。
+测试组织遵循以下约定：依赖内部私有实现的单元测试直接内联在对应源文件末尾的 `#[cfg(test)] mod tests` 中，不拆分外部测试文件，也不使用 `#[cfg(test)] #[path = "..."]` 将 `tests/` 中的文件挂载为内部子模块；各 crate 的 `tests/` 目录仅保留面向公共接口的集成测试（及 `support/` 辅助夹具）。测试覆盖原生 SDK 请求、流事件、取消、审批、工具参数、费用状态、压缩、恢复与分叉、子代理、认证刷新及 TUI；HTTP 与回调测试使用本地夹具，不依赖真实模型账号。
 
 扩展优先沿现有边界进行：新工具实现工具接口，由应用注册；新 MCP 能力提供适配器；新厂商优先使用 Rig 官方连接与方言；模型事实使用官方目录/覆盖；执行策略通过 SDK hook 或统一执行连接接入。避免恢复独立协议客户端、第二份 history、独立计价器或逐轮模型驱动循环。

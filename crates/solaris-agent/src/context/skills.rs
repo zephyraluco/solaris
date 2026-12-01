@@ -755,6 +755,7 @@ impl Skills {
     }
 }
 
+
 #[cfg(test)]
 mod tests {
     use super::*;

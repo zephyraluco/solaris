@@ -1,5 +1,5 @@
 //! Adapt the application's credential format to the SDK's OAuth refresh flow.
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use rig_core::http_client::HttpClientExt;
 use rig_core::providers::auth::{AuthError, DeviceCodeHandler, MemoryTokenStore, TokenStore};
@@ -17,13 +17,21 @@ struct TokenRecord {
     account_id: Option<String>,
 }
 
-pub(crate) async fn refresh(credential: &Credential) -> Result<Credential, OAuthError> {
-    let client = reqwest::Client::builder()
+fn oauth_client() -> Result<reqwest::Client, OAuthError> {
+    static SHARED: OnceLock<reqwest::Client> = OnceLock::new();
+    if let Some(client) = SHARED.get() {
+        return Ok(client.clone());
+    }
+    let built = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(std::time::Duration::from_secs(30))
         .build()
         .map_err(|_| OAuthError::Transport)?;
-    refresh_with(credential, &rig_reqwest::ReqwestClient::from(client)).await
+    Ok(SHARED.get_or_init(|| built).clone())
+}
+
+pub(crate) async fn refresh(credential: &Credential) -> Result<Credential, OAuthError> {
+    refresh_with(credential, &rig_reqwest::ReqwestClient::from(oauth_client()?)).await
 }
 
 async fn refresh_with<H: HttpClientExt>(
@@ -70,12 +78,7 @@ async fn refresh_with<H: HttpClientExt>(
 }
 
 pub(crate) async fn login(show_url: impl FnOnce(String) + Send) -> Result<Credential, OAuthError> {
-    let client = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(std::time::Duration::from_secs(30))
-        .build()
-        .map_err(|_| OAuthError::Transport)?;
-    login_with(&rig_reqwest::ReqwestClient::from(client), show_url).await
+    login_with(&rig_reqwest::ReqwestClient::from(oauth_client()?), show_url).await
 }
 
 async fn login_with<H: HttpClientExt>(

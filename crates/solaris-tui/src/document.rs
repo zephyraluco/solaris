@@ -1,5 +1,5 @@
 //! Stable text anchors independent of viewport rows. Layout whitespace is not an identity.
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
@@ -32,7 +32,7 @@ struct Glyph {
 pub struct TextDocument {
     rows: Vec<Arc<DocumentRow>>,
     row_parts: Vec<(u64, usize)>,
-    parts: HashMap<u64, PartPlacement>,
+    parts: HashMap<u64, Arc<PartPlacement>>,
 }
 
 #[derive(Debug)]
@@ -44,13 +44,14 @@ struct PartPlacement {
 struct PartIndex {
     rows: Vec<Arc<DocumentRow>>,
     glyphs: Vec<Vec<Glyph>>,
-    positions: HashMap<usize, (usize, u16, u16)>,
+    /// Indexed directly by dense grapheme offset `0..count`.
+    positions: Vec<(usize, u16, u16)>,
     whitespace_positions: HashMap<TextAnchor, (usize, u16, u16)>,
 }
 impl PartIndex {
     fn new(rows: Vec<Arc<DocumentRow>>) -> Self {
         let mut count = 0usize;
-        let mut positions = HashMap::new();
+        let mut positions = Vec::new();
         let mut whitespace_positions = HashMap::new();
         let mut glyphs = Vec::with_capacity(rows.len());
         for (row, line) in rows.iter().enumerate() {
@@ -77,7 +78,7 @@ impl PartIndex {
                         grapheme: count,
                         whitespace: 0,
                     };
-                    positions.insert(count, (row, column, width));
+                    positions.push((row, column, width));
                     cells.push(Glyph {
                         anchor,
                         column,
@@ -109,18 +110,79 @@ impl PartIndex {
 
 impl TextDocument {
     pub fn new(rows: Vec<DocumentRow>) -> Self {
-        Self::assemble(rows.into_iter().map(Arc::new).collect(), None)
+        Self::assemble(rows.into_iter().map(Arc::new).collect())
     }
 
     /// Keep the immutable prefix and its part indexes; only index changed parts.
     /// Old documents remain usable by selections held across a streaming update.
     pub fn with_suffix(&self, from: usize, suffix: Vec<DocumentRow>) -> Self {
-        let mut rows = self.rows[..from.min(self.rows.len())].to_vec();
+        let keep = from.min(self.rows.len());
+        if keep == 0 {
+            return Self::new(suffix);
+        }
+
+        let mut rows = Vec::with_capacity(keep + suffix.len());
+        rows.extend(self.rows[..keep].iter().cloned());
         rows.extend(suffix.into_iter().map(Arc::new));
-        Self::assemble(rows, Some(self))
+
+        let mut row_parts = Vec::with_capacity(rows.len());
+        row_parts.extend_from_slice(&self.row_parts[..keep]);
+
+        // Only parts touched by the removed tail or the appended suffix need updating.
+        let mut touched = HashSet::new();
+        for line in &self.rows[keep..] {
+            touched.insert(line.part);
+        }
+        for line in &rows[keep..] {
+            touched.insert(line.part);
+        }
+
+        let mut parts = self.parts.clone();
+        let mut updated_rows: HashMap<u64, Vec<usize>> = HashMap::with_capacity(touched.len());
+        for &part in &touched {
+            if let Some(old) = self.parts.get(&part) {
+                let prefix_end = old.global_rows.partition_point(|&row| row < keep);
+                if prefix_end > 0 {
+                    updated_rows.insert(part, old.global_rows[..prefix_end].to_vec());
+                }
+            }
+        }
+        for (offset, line) in rows[keep..].iter().enumerate() {
+            let row = keep + offset;
+            let list = updated_rows.entry(line.part).or_default();
+            row_parts.push((line.part, list.len()));
+            list.push(row);
+        }
+
+        for part in touched {
+            let Some(global_rows) = updated_rows.remove(&part) else {
+                parts.remove(&part);
+                continue;
+            };
+            let index = match self.parts.get(&part) {
+                Some(old)
+                    if old.index.rows.len() == global_rows.len()
+                        && old.index.rows.iter().zip(&global_rows).all(|(old, row)| {
+                            Arc::ptr_eq(old, &rows[*row]) || old.text == rows[*row].text
+                        }) =>
+                {
+                    old.index.clone()
+                }
+                _ => Arc::new(PartIndex::new(
+                    global_rows.iter().map(|row| rows[*row].clone()).collect(),
+                )),
+            };
+            parts.insert(part, Arc::new(PartPlacement { global_rows, index }));
+        }
+
+        Self {
+            rows,
+            row_parts,
+            parts,
+        }
     }
 
-    fn assemble(rows: Vec<Arc<DocumentRow>>, previous: Option<&Self>) -> Self {
+    fn assemble(rows: Vec<Arc<DocumentRow>>) -> Self {
         let mut grouped = HashMap::<u64, Vec<usize>>::new();
         let mut row_parts = Vec::with_capacity(rows.len());
         for (row, line) in rows.iter().enumerate() {
@@ -131,21 +193,10 @@ impl TextDocument {
         let parts = grouped
             .into_iter()
             .map(|(part, global_rows)| {
-                let old = previous.and_then(|doc| doc.parts.get(&part));
-                let index = match old {
-                    Some(old)
-                        if old.index.rows.len() == global_rows.len()
-                            && old.index.rows.iter().zip(&global_rows).all(|(old, row)| {
-                                Arc::ptr_eq(old, &rows[*row]) || old.text == rows[*row].text
-                            }) =>
-                    {
-                        old.index.clone()
-                    }
-                    _ => Arc::new(PartIndex::new(
-                        global_rows.iter().map(|row| rows[*row].clone()).collect(),
-                    )),
-                };
-                (part, PartPlacement { global_rows, index })
+                let index = Arc::new(PartIndex::new(
+                    global_rows.iter().map(|row| rows[*row].clone()).collect(),
+                ));
+                (part, Arc::new(PartPlacement { global_rows, index }))
             })
             .collect();
         Self {
@@ -164,7 +215,8 @@ impl TextDocument {
         let line = self.rows.get(row)?;
         let (part, local) = self.row_parts.get(row)?;
         let glyphs = self.parts.get(part)?.index.glyphs.get(*local)?;
-        if let Some(glyph) = glyphs.iter().find(|glyph| {
+        let idx = glyphs.partition_point(|glyph| glyph.column.saturating_add(glyph.width) <= column);
+        if let Some(glyph) = glyphs.get(idx).filter(|glyph| {
             column >= glyph.column && column < glyph.column.saturating_add(glyph.width)
         }) {
             return Some(glyph.anchor);
@@ -183,14 +235,14 @@ impl TextDocument {
         let placement = self.parts.get(&anchor.part)?;
         let index = &placement.index;
         let local = if anchor.whitespace == 0 {
-            index.positions.get(&anchor.grapheme).copied()
+            index.positions.get(anchor.grapheme).copied()
         } else if let Some(position) = index.whitespace_positions.get(&anchor) {
             Some(*position)
         } else {
             let previous = anchor
                 .grapheme
                 .checked_sub(1)
-                .and_then(|offset| index.positions.get(&offset))?;
+                .and_then(|offset| index.positions.get(offset))?;
             Some((
                 previous.0,
                 previous

@@ -2,6 +2,7 @@
 name = "solaris-tools"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 description = "Built-in tools for solaris"
 
@@ -9,7 +10,7 @@ description = "Built-in tools for solaris"
 workspace = true
 
 [dependencies]
-base64 = "0.22"
+base64 = { workspace = true }
 serde = { workspace = true }
 solaris-types = { workspace = true }
 async-trait = { workspace = true }
@@ -18,8 +19,8 @@ futures = { workspace = true }
 tokio = { workspace = true, features = ["process", "io-util", "fs"] }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
-sha2 = "0.10"
-tempfile = "3"
+sha2 = { workspace = true }
+tempfile = { workspace = true }
 similar = "2"
 
 [target.'cfg(unix)'.dependencies]

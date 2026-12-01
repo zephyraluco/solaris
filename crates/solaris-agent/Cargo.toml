@@ -2,7 +2,7 @@
 name = "solaris-agent"
 version.workspace = true
 edition.workspace = true
-rust-version = "1.97.1"
+rust-version.workspace = true
 license.workspace = true
 description = "The agent session for solaris: tools declared to a model and run for it"
 
@@ -14,7 +14,7 @@ test-utils = ["solaris-backend/test-utils"]
 
 [dependencies]
 rig-agent.workspace = true
-rig-memory = { version = "0.47", features = ["fs"] }
+rig-memory = { workspace = true, features = ["fs"] }
 rig-core.workspace = true
 solaris-backend = { workspace = true }
 solaris-tools = { workspace = true }
@@ -28,14 +28,14 @@ thiserror = { workspace = true }
 tokio = { workspace = true }
 rusqlite = { version = "0.37", features = ["bundled"] }
 fs2 = "0.4"
-sha2 = "0.10"
+sha2 = { workspace = true }
 jsonschema = { version = "0.33", default-features = false }
 
 [dev-dependencies]
 solaris-agent = { path = ".", features = ["test-utils"] }
 solaris-backend = { workspace = true, features = ["test-utils"] }
 rig-core = { workspace = true, features = ["test-utils"] }
-tempfile = "3"
+tempfile = { workspace = true }
 # The unit tests build tool-call arguments, and the loopback test binds a real
 # socket and drives the real HTTP client.
 serde_json = { workspace = true }

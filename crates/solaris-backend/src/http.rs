@@ -1,6 +1,7 @@
 //! HTTP plumbing shared by both wire protocols: one client, one error
 //! vocabulary, one retry policy.
 
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use reqwest::{Client, StatusCode};
@@ -27,16 +28,22 @@ const MAX_RETRY_AFTER: Duration = Duration::from_secs(30);
 /// Longest provider error message kept from a response body.
 const MAX_DETAIL: usize = 200;
 
-/// Build the client both wires share.
+/// Return the shared HTTP client both wires use.
 ///
 /// Deliberately no whole-request timeout: a turn legitimately streams for
-/// minutes, so only the gap between two chunks is bounded.
+/// minutes, so only the gap between two chunks is bounded. Reusing one client
+/// shares the TLS configuration and connection pool across backends.
 pub fn client() -> Result<Client, BackendError> {
-    Client::builder()
+    static SHARED: OnceLock<Client> = OnceLock::new();
+    if let Some(client) = SHARED.get() {
+        return Ok(client.clone());
+    }
+    let built = Client::builder()
         .user_agent(concat!("solaris/", env!("CARGO_PKG_VERSION")))
         .connect_timeout(CONNECT_TIMEOUT)
         .build()
-        .map_err(|error| BackendError::new(format!("could not set up HTTP: {error}")))
+        .map_err(|error| BackendError::new(format!("could not set up HTTP: {error}")))?;
+    Ok(SHARED.get_or_init(|| built).clone())
 }
 
 /// How many times a failed attempt is worth repeating.

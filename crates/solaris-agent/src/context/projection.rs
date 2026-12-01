@@ -4,7 +4,6 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 use solaris_backend::{ContextUsage, Usage};
 use solaris_types::ToolSpec;
-use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
 
 #[derive(Debug, Clone)]
@@ -68,20 +67,12 @@ fn whole_tokens(header: &Header, history: &Conversation) -> u64 {
     (prompt.saturating_add(tools) as u64).saturating_add(messages)
 }
 
-fn prefix_fingerprint(history: &Conversation, messages: usize) -> u64 {
-    let mut hasher = DefaultHasher::new();
-    for entry in history.entries().take(messages) {
-        (entry.id, std::ptr::from_ref(entry.message).addr()).hash(&mut hasher);
-    }
-    hasher.finish()
-}
-
 #[derive(Default)]
 pub(crate) struct Projection {
     history: Conversation,
     initialized: bool,
     anchor: Option<rig_memory::Anchor>,
-    sent_fingerprint: Option<u64>,
+    sent: bool,
     sent_len: usize,
     sent_header: String,
     pending: Option<rig_core::completion::Usage>,
@@ -128,10 +119,10 @@ impl Projection {
         }
     }
     pub fn observe(&mut self, usage: Usage) {
-        if usage.estimated || self.sent_fingerprint.is_none() {
+        if usage.estimated || !self.sent {
             self.anchor = None;
             self.pending = None;
-            self.sent_fingerprint = None;
+            self.sent = false;
             return;
         }
         let mut measured = rig_core::completion::Usage::new();
@@ -158,11 +149,9 @@ impl Projection {
             .as_ref()
             .and_then(|anchor| self.history.index_of(anchor.through))
             .filter(|&at| {
-                self.sent_fingerprint.is_some_and(|fp| {
-                    self.sent_header == header.request_id
-                        && (at == self.sent_len || at + 1 == self.sent_len)
-                        && prefix_fingerprint(&self.history, self.sent_len) == fp
-                })
+                self.sent
+                    && self.sent_header == header.request_id
+                    && (at == self.sent_len || at + 1 == self.sent_len)
             });
         let tokens = anchored_at
             .and_then(|at| {
@@ -178,8 +167,8 @@ impl Projection {
             .and_then(|anchor| self.history.index_of(anchor.through))
             .is_some_and(|at| at + 1 < self.history.messages().len());
         if sent {
+            self.sent = true;
             self.sent_len = self.history.messages().len();
-            self.sent_fingerprint = Some(prefix_fingerprint(&self.history, self.sent_len));
             self.sent_header.clone_from(&header.request_id);
         }
         ContextUsage {

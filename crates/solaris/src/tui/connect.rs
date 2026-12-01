@@ -775,6 +775,7 @@ fn rect_contains(rect: Rect, x: u16, y: u16) -> bool {
     solaris_tui::util::rect_contains(rect, x, y)
 }
 
+
 #[cfg(test)]
 mod tests {
     use super::*;

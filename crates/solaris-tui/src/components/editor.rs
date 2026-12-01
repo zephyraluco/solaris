@@ -1158,6 +1158,7 @@ fn wrap_chars(chars: &[char], width: usize) -> Vec<(usize, usize, String)> {
     segments
 }
 
+
 #[cfg(test)]
 mod tests {
     use super::*;

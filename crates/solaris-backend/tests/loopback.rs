@@ -8,15 +8,14 @@
 //! reaches the network.
 
 use std::net::SocketAddr;
+use std::pin::Pin;
+use std::sync::Arc;
 use std::time::Duration;
 
-use futures::StreamExt;
+use futures::{Stream, StreamExt};
+use harness::{AgentEvent, TurnRequest};
 use rig_core::message::Message;
-use solaris_agent::AgentEvent;
-use solaris_backend::{Backend, Endpoint, TurnPlan};
-use solaris_backend::{ModelConnector, Usage, Wire};
-use std::sync::Arc;
-use test_support::TurnRequest;
+use solaris_backend::{Backend, Endpoint, ModelConnector, TurnPlan, Usage, Wire};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
@@ -609,8 +608,8 @@ async fn user_and_tool_images_reach_all_three_rig_protocols_without_journal_meta
                 result.metadata.images.push(image.clone());
                 result.metadata.details = serde_json::json!({"journal": "journal-only-marker"});
                 vec![
-                    Message::tool_use(call),
-                    test_support::messages::tool_result(result),
+                    harness::tool_use(call),
+                    harness::tool_result(result),
                 ]
             } else {
                 vec![Message::User {
@@ -835,7 +834,7 @@ async fn official_messages_listing_follows_every_page_under_the_gateway_root() {
             label: "custom".into(),
             env_keys: &[],
         },
-        model: test_support::parameters("test", 100),
+        model: harness::parameters("test", 100),
 
         prompt_cache_key: None,
     })
@@ -854,10 +853,216 @@ async fn official_messages_listing_follows_every_page_under_the_gateway_root() {
     }
 }
 
-#[path = "../../solaris-agent/tests/support/mod.rs"]
-mod test_support;
+mod native_request {
+    use super::harness::{self, AgentEvent, TurnRequest};
+    use super::{Arc, Pin, Stream, StreamExt};
+    use rig_core::serve::Serve;
 
-use test_support::messages::MessageFixture;
+    pub type EventStream = Pin<Box<dyn Stream<Item = AgentEvent> + Send>>;
 
-#[path = "../../solaris-agent/tests/support/native_request.rs"]
-mod native_request;
+    pub async fn request(
+        backend: Arc<dyn solaris_backend::ModelConnector>,
+        request: TurnRequest,
+    ) -> Result<EventStream, solaris_backend::BackendError> {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let client = backend
+            .model_client()
+            .await?
+            .with_status_observer(move |text| {
+                let _ = tx.send(AgentEvent::Status(text));
+            });
+        let mut native = rig_core::completion::CompletionRequest::from(request.history);
+        for tool in request.tools {
+            native = native.tool(rig_core::completion::ToolDefinition::new(
+                rig_core::message::ToolName::new(tool.name)
+                    .map_err(|e| solaris_backend::BackendError::new(e.to_string()))?,
+                tool.description,
+                tool.parameters,
+            ));
+        }
+        let reply = client
+            .serve(
+                rig_core::effect::EffectKind::Completion {
+                    request: Arc::new(native),
+                    stream: true,
+                },
+                rig_core::serve::Dispatch::new(rig_core::effect::EffectId::from_raw(0), true),
+            )
+            .await;
+        let mut events = harness::adapt(reply.into_stream(), rx);
+        let mut opening = Vec::new();
+        while let Some(event) = events.next().await {
+            match event {
+                AgentEvent::Error(error) => {
+                    return Err(solaris_backend::BackendError::new(error));
+                }
+                event @ AgentEvent::Status(_) => opening.push(event),
+                event => {
+                    opening.push(event);
+                    return Ok(Box::pin(futures::stream::iter(opening).chain(events)));
+                }
+            }
+        }
+        Err(solaris_backend::BackendError::new(
+            "model stream ended without a complete response",
+        ))
+    }
+}
+
+mod harness {
+    use super::{Pin, Stream, StreamExt, Usage};
+    use rig_core::message::{
+        AssistantContent, AssistantMessage, CallId, ImageMediaType, Message, ToolName,
+        ToolResultContent, UserContent,
+    };
+    use rig_core::streaming::{Item, Relayed, StreamEvent, StreamEvents};
+    use solaris_types::{ToolCall as SolarisToolCall, ToolResult, ToolSpec};
+    use std::collections::HashMap;
+    use tokio::sync::mpsc::UnboundedReceiver;
+
+    #[derive(Debug, Clone, PartialEq)]
+    pub enum AgentEvent {
+        Status(String),
+        TextDelta(String),
+        TurnComplete { usage: Usage, cost_usd: f64 },
+        Error(String),
+    }
+
+    impl AgentEvent {
+        pub fn is_terminal(&self) -> bool {
+            matches!(self, Self::TurnComplete { .. } | Self::Error(_))
+        }
+    }
+
+    #[derive(Debug, Clone)]
+    pub struct TurnRequest {
+        pub history: Vec<Message>,
+        pub tools: Vec<ToolSpec>,
+    }
+
+    impl TurnRequest {
+        pub fn new(history: Vec<Message>) -> Self {
+            Self {
+                history,
+                tools: Vec::new(),
+            }
+        }
+    }
+
+    pub fn parameters(id: &str, output_tokens: u32) -> solaris_backend::ModelParameters {
+        let mut spec = rig_core::catalog::ModelSpec::new(
+            rig_core::providers::registry::ProviderId::declare("fixture").unwrap(),
+            id,
+        )
+        .with_tools(true)
+        .with_max_output_tokens(output_tokens);
+        spec.input.image = true;
+        solaris_backend::ModelParameters::new(spec, Some(output_tokens), true)
+    }
+
+    pub fn tool_use(call: SolarisToolCall) -> Message {
+        Message::Assistant(AssistantMessage::new(vec![AssistantContent::tool_call(
+            call.id,
+            ToolName::new(call.name).unwrap(),
+            call.input,
+        )]))
+    }
+
+    pub fn tool_result(result: ToolResult) -> Message {
+        let mut content = vec![ToolResultContent::text(result.output)];
+        for image in result.metadata.images {
+            let media_type = match image.media_type.as_str() {
+                "image/png" => Some(ImageMediaType::PNG),
+                "image/jpeg" => Some(ImageMediaType::JPEG),
+                "image/gif" => Some(ImageMediaType::GIF),
+                "image/webp" => Some(ImageMediaType::WEBP),
+                _ => None,
+            };
+            content.push(ToolResultContent::image_base64(
+                image.data, media_type, None,
+            ));
+        }
+        Message::User {
+            content: vec![UserContent::ToolResult(rig_core::message::ToolResult {
+                call: CallId::from_wire(&result.id),
+                name: ToolName::new(result.name).unwrap(),
+                is_error: result.is_error,
+                content,
+            })],
+        }
+    }
+
+    pub fn adapt(
+        stream: StreamEvents,
+        status: UnboundedReceiver<AgentEvent>,
+    ) -> Pin<Box<dyn Stream<Item = AgentEvent> + Send>> {
+        struct State {
+            stream: StreamEvents,
+            status: UnboundedReceiver<AgentEvent>,
+            parts: HashMap<rig_core::streaming::Part, String>,
+            done: bool,
+        }
+        let state = State {
+            stream,
+            status,
+            parts: HashMap::new(),
+            done: false,
+        };
+        Box::pin(futures::stream::unfold(state, |mut state| async move {
+            loop {
+                if state.done {
+                    return None;
+                }
+                let next = tokio::select! {
+                    biased;
+                    Some(status) = state.status.recv() => return Some((status, state)),
+                    next = state.stream.next() => next,
+                };
+                match next {
+                    Some(Ok(Relayed::Item(Item::Event(StreamEvent::Text { part, text })))) => {
+                        state.parts.entry(part).or_default().push_str(&text);
+                        return Some((AgentEvent::TextDelta(text), state));
+                    }
+                    Some(Ok(Relayed::Item(Item::Event(StreamEvent::End {
+                        part,
+                        content: AssistantContent::Text(text),
+                    })))) => {
+                        let prev = state.parts.remove(&part).unwrap_or_default();
+                        if let Some(suffix) = text.text.strip_prefix(&prev)
+                            && !suffix.is_empty()
+                        {
+                            return Some((AgentEvent::TextDelta(suffix.to_string()), state));
+                        }
+                    }
+                    Some(Ok(Relayed::Done(response))) => {
+                        state.done = true;
+                        if let Some(error) = response.error.as_ref().or(response.aborted.as_ref()) {
+                            return Some((AgentEvent::Error(error.clone()), state));
+                        }
+                        return Some((
+                            AgentEvent::TurnComplete {
+                                usage: Usage::from(response.usage),
+                                cost_usd: response.usage.cost.map_or(0.0, |c| c.total),
+                            },
+                            state,
+                        ));
+                    }
+                    Some(Ok(_)) => {}
+                    Some(Err(error)) => {
+                        state.done = true;
+                        return Some((AgentEvent::Error(error.to_string()), state));
+                    }
+                    None => {
+                        state.done = true;
+                        return Some((
+                            AgentEvent::Error(
+                                "model stream ended without a complete response".into(),
+                            ),
+                            state,
+                        ));
+                    }
+                }
+            }
+        }))
+    }
+}
