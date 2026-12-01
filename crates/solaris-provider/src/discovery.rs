@@ -29,16 +29,13 @@ impl ModelDiscovery {
             .as_ref()
             .map(|dir| dir.join(format!("{}.json", digest(self.endpoint.as_bytes()))))
     }
-    fn save(&self, ids: &[String]) -> Result<(), String> {
-        let Some(path) = self.cache_path() else {
-            return Ok(());
-        };
+    fn save_to_disk(path: &std::path::Path, endpoint: &str, ids: &[String]) -> Result<(), String> {
         let directory = path.parent().ok_or("invalid cache directory")?;
         std::fs::create_dir_all(directory).map_err(|error| error.to_string())?;
         let ids_json = serde_json::to_vec(ids).map_err(|error| error.to_string())?;
         let data = CachedModels {
             version: 1,
-            endpoint: digest(self.endpoint.as_bytes()),
+            endpoint: digest(endpoint.as_bytes()),
             ids: ids.to_vec(),
             checksum: digest(&ids_json),
         };
@@ -50,14 +47,13 @@ impl ModelDiscovery {
         file.persist(path).map_err(|error| error.to_string())?;
         Ok(())
     }
-    fn cached(&self) -> Option<Vec<String>> {
-        let path = self.cache_path()?;
-        if std::fs::metadata(&path).ok()?.len() > 1024 * 1024 {
+    fn load_from_disk(path: &std::path::Path, endpoint: &str) -> Option<Vec<String>> {
+        if std::fs::metadata(path).ok()?.len() > 1024 * 1024 {
             return None;
         }
         let data: CachedModels = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
         if data.version != 1
-            || data.endpoint != digest(self.endpoint.as_bytes())
+            || data.endpoint != digest(endpoint.as_bytes())
             || digest(&serde_json::to_vec(&data.ids).ok()?) != data.checksum
         {
             return None;
@@ -94,14 +90,35 @@ impl ModelSource for ModelDiscovery {
     async fn models(&self) -> Result<Vec<String>, BackendError> {
         match self.inner.models().await {
             Ok(ids) => {
-                let warning = self.save(&ids).err().map(|_| {
-                    "Model discovery succeeded, but its local cache could not be saved.".to_string()
-                });
+                let warning = if let Some(path) = self.cache_path() {
+                    let endpoint = self.endpoint.clone();
+                    let snapshot = ids.clone();
+                    let saved = tokio::task::spawn_blocking(move || {
+                        Self::save_to_disk(&path, &endpoint, &snapshot)
+                    })
+                    .await
+                    .unwrap_or_else(|error| Err(error.to_string()));
+                    saved.err().map(|_| {
+                        "Model discovery succeeded, but its local cache could not be saved."
+                            .to_string()
+                    })
+                } else {
+                    None
+                };
                 *self.notice.lock().unwrap_or_else(|p| p.into_inner()) = warning;
                 Ok(ids)
             }
             Err(error) => {
-                match self.cached().filter(|ids| !ids.is_empty()) {
+                let cached = if let Some(path) = self.cache_path() {
+                    let endpoint = self.endpoint.clone();
+                    tokio::task::spawn_blocking(move || Self::load_from_disk(&path, &endpoint))
+                        .await
+                        .ok()
+                        .flatten()
+                } else {
+                    None
+                };
+                match cached.filter(|ids| !ids.is_empty()) {
                     Some(ids) => {
                         *self.notice.lock().unwrap_or_else(|p| p.into_inner()) = Some("Using a cached model list; remote discovery failed. Retry to refresh it.".into());
                         Ok(ids)

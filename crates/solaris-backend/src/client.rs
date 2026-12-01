@@ -95,6 +95,7 @@ pub struct Backend {
     pub(super) max_tokens: u32,
     pub(super) facts: rig_core::catalog::ModelFacts,
     pub(super) prompt_cache_key: Option<&'static str>,
+    pub(super) session_id: Option<String>,
     pub(super) chatgpt: Option<(String, u64)>,
     pub(super) capabilities: crate::ModelCapabilities,
 }
@@ -129,9 +130,18 @@ impl Backend {
             max_tokens: plan.model.output_tokens(),
             facts: plan.model.facts().clone(),
             prompt_cache_key: plan.prompt_cache_key,
+            session_id: None,
             chatgpt: None,
             capabilities: plan.model.capabilities(),
         })
+    }
+
+    /// Bind an explicit session identifier for upstream `session_header` routing
+    /// instead of falling back to the process-wide default.
+    pub fn with_session_id(mut self, session_id: impl Into<String>) -> Self {
+        let id = session_id.into();
+        self.session_id = (!id.is_empty()).then_some(id);
+        self
     }
 
     /// The protocol selected for this immutable request configuration.

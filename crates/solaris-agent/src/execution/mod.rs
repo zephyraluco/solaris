@@ -107,6 +107,10 @@ pub(crate) fn start(input: TurnInput) -> AgentEventStream {
         .iter()
         .map(|tool| ToolSpec::new(tool.name(), tool.description(), tool.parameters()))
         .collect();
+    let tool_index = tools
+        .iter()
+        .map(|tool| (tool.name().to_owned(), Arc::clone(tool)))
+        .collect();
     let lazy_tools = specs.iter().any(|spec| spec.name == "tool_search")
         && specs
             .iter()
@@ -128,7 +132,9 @@ pub(crate) fn start(input: TurnInput) -> AgentEventStream {
         model_steps: std::sync::atomic::AtomicU32::new(0),
         inner,
         tools,
+        tool_index,
         specs,
+        validators: std::sync::Mutex::new(std::collections::HashMap::new()),
         approver: Arc::clone(&options.approver),
         cwd: options.cwd.clone(),
         temp_dir: options.temp_dir.clone(),
@@ -173,7 +179,11 @@ struct Runner {
     model_steps: std::sync::atomic::AtomicU32,
     inner: Arc<dyn ModelConnector>,
     tools: Vec<Arc<dyn Tool>>,
+    tool_index: std::collections::HashMap<String, Arc<dyn Tool>>,
     specs: Vec<ToolSpec>,
+    validators: std::sync::Mutex<
+        std::collections::HashMap<String, Result<Arc<jsonschema::Validator>, String>>,
+    >,
     active_tools: std::sync::Mutex<std::collections::BTreeSet<String>>,
     approver: Arc<dyn Approver>,
     cwd: PathBuf,
@@ -333,6 +343,27 @@ impl Runner {
         true
     }
 
+    fn validator_for(&self, name: &str) -> Option<Result<Arc<jsonschema::Validator>, String>> {
+        if let Some(cached) = self
+            .validators
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(name)
+            .cloned()
+        {
+            return Some(cached);
+        }
+        let spec = self.specs.iter().find(|spec| spec.name == name)?;
+        let compiled = jsonschema::validator_for(&spec.parameters)
+            .map(Arc::new)
+            .map_err(|error| error.to_string());
+        self.validators
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(name.to_owned(), compiled.clone());
+        Some(compiled)
+    }
+
     fn request_tools(&self) -> Vec<ToolSpec> {
         let active = self.active_tools.lock().unwrap_or_else(|p| p.into_inner());
         self.specs
@@ -400,7 +431,7 @@ impl Runner {
             return ToolResult::error(call, "invalid tool arguments: expected a JSON object")
                 .into();
         }
-        let Some(tool) = self.tools.iter().find(|tool| tool.name() == call.name) else {
+        let Some(tool) = self.tool_index.get(&call.name) else {
             return ToolResult::error(
                 call,
                 format!("there is no tool called `{}` in this session", call.name),
@@ -410,14 +441,13 @@ impl Runner {
 
         // External schema retrieval is disabled in the dependency features.
         // Validate before approvals or side effects, including extension tools.
-        let Some(spec) = self.specs.iter().find(|spec| spec.name == call.name) else {
-            return ToolResult::error(call, "tool has no prepared specification").into();
-        };
-        let schema = spec.parameters.clone();
-        let validator = match jsonschema::validator_for(&schema) {
-            Ok(validator) => validator,
-            Err(error) => {
+        let validator = match self.validator_for(&call.name) {
+            Some(Ok(validator)) => validator,
+            Some(Err(error)) => {
                 return ToolResult::error(call, format!("invalid tool schema: {error}")).into();
+            }
+            None => {
+                return ToolResult::error(call, "tool has no prepared specification").into();
             }
         };
         if let Err(error) = validator.validate(&call.input) {
@@ -647,9 +677,7 @@ impl From<ToolResult> for CallOutcome {
 }
 
 pub(crate) async fn wait_for_cancel(cancel: &Cancel) {
-    while !cancel.is_cancelled() {
-        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-    }
+    cancel.cancelled().await;
 }
 /// A stream over the loop's channel.
 ///
@@ -686,8 +714,8 @@ impl Stream for EventStream {
 }
 
 mod compaction;
-pub(crate) use compaction::compact_now;
 use compaction::compact_memory;
+pub(crate) use compaction::compact_now;
 
 #[cfg(test)]
 mod tests {
@@ -2404,5 +2432,5 @@ mod tests {
 }
 
 pub(crate) mod connection;
-pub(crate) mod tool_search;
 pub(crate) mod content;
+pub(crate) mod tool_search;

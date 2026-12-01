@@ -74,14 +74,11 @@ async fn await_request<T>(
     tokio::pin!(request);
     let deadline = tokio::time::sleep(Duration::from_secs(seconds));
     tokio::pin!(deadline);
-    let mut ticker = tokio::time::interval(Duration::from_millis(25));
-    loop {
-        tokio::select! {
-            biased;
-            _ = ticker.tick() => if ctx.is_cancelled() { return Err(cancelled); },
-            _ = &mut deadline => return Err(timed_out),
-            result = &mut request => return Ok(result),
-        }
+    tokio::select! {
+        biased;
+        _ = ctx.cancel.cancelled() => Err(cancelled),
+        _ = &mut deadline => Err(timed_out),
+        result = &mut request => Ok(result),
     }
 }
 
@@ -92,12 +89,33 @@ fn truncate_result(text: &mut String, notice: &str) {
     }
 }
 
+fn exceeds_json_limit(value: &Value, limit: usize) -> bool {
+    struct LimitWriter {
+        written: usize,
+        limit: usize,
+    }
+    impl std::io::Write for LimitWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.written = self.written.saturating_add(buf.len());
+            if self.written > self.limit {
+                return Err(std::io::Error::other("limit exceeded"));
+            }
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut writer = LimitWriter { written: 0, limit };
+    serde_json::to_writer(&mut writer, value).is_err() && writer.written > limit
+}
+
 pub(crate) fn tool_output(result: rmcp::model::CallToolResult, ctx: &ToolContext) -> ToolOutput {
     let encoded = match serde_json::to_value(&result) {
         Ok(value) => value,
         Err(_) => return ToolOutput::error("invalid MCP result"),
     };
-    if encoded.to_string().len() > MAX_RESULT_BYTES {
+    if exceeds_json_limit(&encoded, MAX_RESULT_BYTES) {
         return ToolOutput::error("MCP result exceeds the 2 MiB result limit; narrow the request");
     }
     let mut text = String::new();
@@ -303,10 +321,10 @@ impl Tool for ProtocolTool {
             Ok(Err(error)) => return ToolOutput::error(error),
             Err(error) => return ToolOutput::error(error),
         };
-        let mut text = value.to_string();
-        if text.len() > MAX_RESULT_BYTES {
+        if exceeds_json_limit(&value, MAX_RESULT_BYTES) {
             return ToolOutput::error("MCP protocol result exceeds 2 MiB; narrow the request");
         }
+        let mut text = value.to_string();
         truncate_result(
             &mut text,
             "\n[MCP result truncated; full structured result retained]",
@@ -314,5 +332,22 @@ impl Tool for ProtocolTool {
         let mut output = ToolOutput::ok(text);
         output.metadata.details = json!({"mcp": value});
         output
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exceeds_json_limit_matches_serialized_length_and_short_circuits() {
+        let small = json!({"ok": true, "n": 42});
+        let exact = small.to_string().len();
+        assert!(!exceeds_json_limit(&small, exact));
+        assert!(exceeds_json_limit(&small, exact - 1));
+
+        let large = json!({"blob": "x".repeat(4096)});
+        assert!(exceeds_json_limit(&large, 128));
+        assert!(!exceeds_json_limit(&large, 5000));
     }
 }

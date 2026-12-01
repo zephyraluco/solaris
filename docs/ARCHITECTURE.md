@@ -28,7 +28,7 @@ graph TD
 | `solaris` | CLI、TUI、ACP 适配、桌面宿主线程与共享会话组装 | `main.rs`、`application/`、`desktop/`、`cli/`、`tui/`、`acp/` |
 | `solaris-provider` | 连接预设、用户端点、官方模型事实解析、凭据存储与刷新、远程模型列表 | `config.rs`、`selection.rs`、`credentials/`、`discovery.rs` |
 | `solaris-backend` | Rig 原生模型连接、协议选择、HTTP 策略与连接池复用、有限重试、请求用量转换 | `lib.rs`、`connection.rs`、`client.rs`、`request.rs`、`http.rs` |
-| `solaris-agent` | 会话入口、SDK 执行器集成、审批、任务调度、队列、压缩、子代理、持久化 | `runtime/`、`execution/`、`policy/`、`context/`、`tasks/`、`storage/` |
+| `solaris-agent` | 会话入口、SDK 执行器集成、审批、任务调度、队列、压缩、子代理、持久化 | `runtime/`、`execution/`、`policy/`、`context/`、`tasks.rs`、`storage/` |
 | `solaris-tools` | 工具注册与选择、跨平台 Shell 执行环境、文件操作、搜索、输出截断与变更记录 | `lib.rs`、`environment.rs`、`runner.rs`、`tools/` |
 | `solaris-mcp` | MCP 并发连接、工具发现、资源与提示词操作、工具适配 | `lib.rs`、`config.rs`、`transport.rs`、`adapter.rs` |
 | `solaris-tui` | 增量文本选择文档、组件、布局、输入、浮层、主题、终端生命周期 | `lib.rs`、`document.rs`、`selection.rs`、`components/` |
@@ -74,9 +74,9 @@ Solaris 只保留一个生产模型入口：`ModelConnector::model_client()` 返
 
 ### 认证和请求
 
-API 凭据与订阅凭据分开管理。ChatGPT 浏览器认证和令牌交换使用官方 `rig_core::providers::auth` 与 `providers::chatgpt::auth` 中的 Authenticator，并复用进程级 `OnceLock<reqwest::Client>`；Solaris 负责交互期限、持久化和共享刷新协调。父子连接共享刷新状态，轮换令牌保存失败时保留新令牌并重试保存。自定义端点不能接收订阅令牌。
+API 凭据与订阅凭据分开管理。ChatGPT 浏览器认证和令牌交换使用官方 `rig_core::providers::auth` 与 `providers::chatgpt::auth` 中的 Authenticator，并复用进程级 `OnceLock<reqwest::Client>`；Solaris 负责交互期限、持久化和共享刷新协调。父子连接共享刷新状态，轮换令牌保存失败时保留新令牌并重试保存；异步凭据落盘与远程模型列表磁盘缓存读写通过 `tokio::task::spawn_blocking` 卸载，避免阻塞异步运行时工作线程。自定义端点不能接收订阅令牌。
 
-后端使用官方模型、方言、ModelAdapter 和 Serve handler。请求策略保留首个内容到达前的有限重试、Retry-After、明确网关拒绝后的兼容修正，以及产品会话头，HTTP 不可重试的请求构造错误映射为 `rig-http` 的 `Error::permanent`。已收到内容或无法确认可安全重试的载荷后不重放请求。模型后端通过 `OnceLock<reqwest::Client>` 进程级复用连接池与 TLS 配置；Solaris 不自行解析 SSE 或重新实现厂商协议。
+后端使用官方模型、方言、ModelAdapter 和 Serve handler。请求策略保留首个内容到达前的有限重试、Retry-After、明确网关拒绝后的兼容修正，以及产品会话头（`Backend::with_session_id` 支持按会话覆盖默认进程级会话 ID），HTTP 不可重试的请求构造错误映射为 `rig-http` 的 `Error::permanent`。已收到内容或无法确认可安全重试的载荷后不重放请求。模型后端通过 `OnceLock<reqwest::Client>` 进程级复用连接池与 TLS 配置；Solaris 不自行解析 SSE 或重新实现厂商协议。
 
 ## 4. 会话执行与安全边界
 
@@ -109,9 +109,9 @@ sequenceDiagram
 
 - **steering**：在请求边界插入纠正信息，不打断已经执行的工具。
 - **follow-up**：当前任务之后开始后续任务。
-- **工具执行**：校验 JSON 参数与工具 schema，应用模式、权限及审批；拒绝或执行错误作为工具反馈交给 SDK。
+- **工具执行**：在每轮执行器中通过 `HashMap` 索引工具并按工具名惰性缓存预编译的 `jsonschema::Validator`，避免每次工具调用重复编译 Schema；随后应用模式、权限及审批，拒绝或执行错误作为工具反馈交给 SDK。
 - **输出截断**：残缺工具调用被拒绝，模型获得重新提交完整参数的反馈；不会执行半个调用。
-- **取消**：取消模型执行及可取消的工具进程，不回滚已经发生的文件或外部副作用。
+- **取消**：`Cancel` 基于 `AtomicBool` 与 `tokio::sync::Notify` 提供事件驱动的 `Cancel::cancelled()`（并支持父子令牌链传播），工具调度、Shell 子进程、MCP 请求、SDK 执行器与子代理收集循环均直接等待取消事件而无轮询定时器；取消不回滚已经发生的文件或外部副作用。
 - **步数**：默认不限制请求次数或执行时长；可设置 `steps`，最后一步撤下全部工具并请求总结。父子独立计数；新用户输入开始新的执行阶段。委托深度单独控制，默认一层。
 
 `SessionRuntime` 的单一处理任务串行接收发送、取消、插话、排队、清空、压缩、资源替换和连接切换等命令。`submit()` 同步入队并返回接受回执，`execute()` 等待接受结果；调用方消费带元数据的事件流，或通过 `subscribe()` 订阅，通过 `snapshot()` 查询状态。运行时不再 Deref 为 Agent，也没有启动前的 `configure()` 命令分支。初始资源通过构造阶段注入；运行时命令统一入队，并在状态更新后回复接受回执。
@@ -130,7 +130,7 @@ agent 内部职责按目录组织：
 | `execution/` | Rig hook/handler、固定请求快照、压缩协调（`compaction.rs`）、工具桥接和执行连接 |
 | `policy/` | 权限、审批、权限规则与执行设置 |
 | `context/` | 提示词资源、技能、请求估算和压缩策略 |
-| `tasks/` | 前后台子代理、并发、取消和结果交付 |
+| `tasks.rs` | 前后台子代理、并发、取消和结果交付 |
 | `storage/` | native memory、journal、计费账本、执行记录和提交检查点 |
 
 `AgentOptions` 仅包含用户会话配置；资源通过 `with_resources(ResourceSnapshot)` 独立注入。审批策略从原始配置为每个会话构造一次，子代理不会继承已包装的策略实例。共享 Jobs、当前委托深度、子模型工厂与费用报告保存在内部会话服务中，不混入用户配置。应用生命周期的 `Runtime` 持有已加载的 `SessionRuntime` 与 Jobs；切换界面或结束一个父轮次不会销毁后台任务。
@@ -195,13 +195,13 @@ Jobs 控制运行和取消。并发槽位只覆盖实际模型请求及普通工
 
 - **Linux/macOS**：`bash` 工具使用系统 `bash -c`，采用原生 POSIX 路径与系统 `PATH`。
 - **Windows**：默认使用 `powershell` 工具，按顺序尝试 `pwsh`（PowerShell 7）→ `powershell`（Windows PowerShell）→ `cmd /C`，使用 `-NoLogo -NoProfile -NonInteractive -Command` 并统一 UTF-8 输出编码；也可通过 `--tools +bash,-powershell` 切换到宿主机 Git Bash（自动探测 `%ProgramFiles%\Git\bin\bash.exe`、`%ProgramFiles(x86)%\Git\bin\bash.exe` 及 `PATH`）或 `--tools +cmd,-powershell` 显式使用 `cmd.exe`。平台探测与命令准备逻辑封装在 `tools/shell/platform.rs`，支持通过 `settings.json` 中的 `shell_path`（或环境变量 `SOLARIS_SHELL_PATH`）与 `shell_command_prefix` 自定义壳路径与命令前缀。
-- **进程**：每次调用建立子进程并捕获 stdout/stderr，不依赖持久交互式终端；取消与超时按平台清理进程树（Unix 进程组，Windows `taskkill /T /F`）。
+- **进程**：每次调用建立子进程并捕获 stdout/stderr，不依赖持久交互式终端；取消与超时通过事件驱动通知按平台清理进程树（Unix 进程组，Windows `taskkill /T /F`）；Shell 输出清洗对常见干净 UTF-8/ASCII 路径采用零分配借用快速路径。
 - **文件变更**：先校验并发修改与路径规范化，再在同一目录写临时文件并落盘后原子替换，保留哈希及 diff 供审阅和撤销。原子替换不代表业务级回滚。
 - **搜索与输出**：`grep`、`find` 分别调用 `rg`、`fd`；输出按工具策略截断，并通过附件路径保留需要的完整输出。
 
 ## 9. MCP 与展示
 
-`solaris-mcp` 按职责拆分为 `config.rs`（配置与状态）、`transport.rs`（Stdio / Streamable HTTP 建连与共享 `OnceLock<reqwest::Client>`）、`adapter.rs`（工具及协议适配器）和 `lib.rs`（`McpManager`）。`McpManager::connect()` 通过 `futures::future::join_all` 并发建立所有配置服务器连接并发现工具（结果按配置名称有序汇总）；应用取得适配器并注册到工具表。资源、资源模板和提示词操作同样映射成工具，经过统一权限、审批和执行策略路径。工具适配器持有连接引用，连接随最后一个持有者释放。单个服务器失败以诊断报告，不替代本地工具执行。
+`solaris-mcp` 按职责拆分为 `config.rs`（配置与状态）、`transport.rs`（Stdio / Streamable HTTP 建连与共享 `OnceLock<reqwest::Client>`）、`adapter.rs`（工具及协议适配器，结果大小上限通过短路计数 `io::Write` 零分配校验，取消等待走事件驱动 `Cancel::cancelled()`）和 `lib.rs`（`McpManager`）。`McpManager::connect()` 通过 `futures::future::join_all` 并发建立所有配置服务器连接并发现工具（结果按配置名称有序汇总）；应用取得适配器并注册到工具表。资源、资源模板和提示词操作同样映射成工具，经过统一权限、审批和执行策略路径。工具适配器持有连接引用，连接随最后一个持有者释放。单个服务器失败以诊断报告，不替代本地工具执行。
 
 应用层负责命令、对话状态、转录、终端输入与认证交互；`solaris-tui` 提供可复用组件框架。Markdown 使用官方 `tui-markdown` 依赖，并在展示层适配所需样式。流式思考、文本和工具事件由 agent hook 产生，应用维护展示投影，展示数据不作为 SDK 工作历史。
 
@@ -211,7 +211,7 @@ Jobs 控制运行和取消。并发槽位只覆盖实际模型请求及普通工
 
 应用模块按职责分离：`application/session.rs` 管理当前 Runtime 接口、命令回执和带背压的事件订阅；`application/navigation.rs` 在后台串行加载列表、恢复、分叉和历史，使用请求代次拒绝旧结果；`application/connection.rs` 持有认证交互、连接工厂和模型发现状态；`application/resources.rs` 准备与延迟发布资源。
 
-`presentation/session.rs` 是实时与恢复共用的展示 reducer，按会话、执行标识和序号更新，既拒绝重复/异会话事件，也避免迟到结果污染当前轮次；子任务用量携带 Job ID，更新原发起轮次而非恰好活跃的轮次。它不是模型历史。`state::SessionState` 为其组合终端滚动状态；选择、展开、主题等展示状态不进入执行器。`tui/app/session_view.rs`、`tui/view/transcript.rs`（搭配 `transcript/format.rs` 处理轮次元数据与摘要格式化）、`tui/view/dialogs/` 负责应用布局、转录和弹窗；`solaris-tui` 保持不依赖执行或 provider 的通用组件。
+`presentation/session.rs` 是实时与恢复共用的展示 reducer，按会话、执行标识和序号更新，既拒绝重复/异会话事件，也避免迟到结果污染当前轮次；子任务用量携带 Job ID，更新原发起轮次而非恰好活跃的轮次。它不是模型历史。`state::SessionState` 为其组合终端滚动状态；选择、展开、主题等展示状态不进入执行器。`tui/app/session_view.rs`、`tui/view/transcript/`（`mod.rs`、`format.rs`、`steps.rs`）、`tui/view/question/`（`mod.rs`、`render.rs`）、`tui/connect/`（`mod.rs`、`render.rs`）和 `tui/view/dialogs/` 负责应用布局、转录与交互面板；`solaris-tui` 保持不依赖执行或 provider 的通用组件（`components/editor/` 含 `mod.rs` 与 `render.rs`）。
 
 转录按轮次内容版本缓存，已完成历史复用排版；活动轮次中的连续 Markdown 片段单独缓存。状态、统计与动画不使正文布局失效，spinner 和子代理活动行独立更新。选择文档（`solaris-tui/src/document.rs`）通过 `Arc<PartPlacement>` 按稳定 part ID 共享不可变字素索引，`with_suffix` 仅对受影响的尾段 part 增量重建索引；字素位置使用连续 `Vec` 索引并通过 `partition_point` 二分查找命中列，旧文档仍可供跨更新选区使用。
 

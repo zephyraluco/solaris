@@ -1,7 +1,6 @@
 //! Bounded delegation with isolated conversations and inherited policy.
 
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 use crate::{AgentEvent, AgentEventStream, UsageTotals};
 use async_trait::async_trait;
@@ -393,15 +392,19 @@ async fn collect(
     tx: &UnboundedSender<AgentEvent>,
     task_id: &str,
 ) -> ToolOutput {
-    let mut ticker = tokio::time::interval(Duration::from_millis(50));
+    let cancel_fut = ctx.cancel.cancelled();
+    tokio::pin!(cancel_fut);
     let mut text = String::new();
     let mut clipped = false;
     let mut completed = false;
     loop {
         tokio::select! {
             biased;
-            _ = ticker.tick() => {
-                if ctx.is_cancelled() || tx.is_closed() { return ToolOutput::error("subagent was cancelled"); }
+            _ = &mut cancel_fut => {
+                return ToolOutput::error("subagent was cancelled");
+            }
+            _ = tx.closed() => {
+                return ToolOutput::error("subagent was cancelled");
             }
             event = stream.next() => match event {
                 Some(AgentEvent::TextDelta(chunk)) => {

@@ -215,7 +215,8 @@ impl TextDocument {
         let line = self.rows.get(row)?;
         let (part, local) = self.row_parts.get(row)?;
         let glyphs = self.parts.get(part)?.index.glyphs.get(*local)?;
-        let idx = glyphs.partition_point(|glyph| glyph.column.saturating_add(glyph.width) <= column);
+        let idx =
+            glyphs.partition_point(|glyph| glyph.column.saturating_add(glyph.width) <= column);
         if let Some(glyph) = glyphs.get(idx).filter(|glyph| {
             column >= glyph.column && column < glyph.column.saturating_add(glyph.width)
         }) {

@@ -1,4 +1,6 @@
 //! Product request options through official HTTP middleware. Framing stays in Rig.
+use std::borrow::Cow;
+
 use rig_core::{
     driver::{Exchange, Opening, Transport},
     error::ProviderError,
@@ -11,10 +13,14 @@ use rig_core::{
 
 impl crate::Backend {
     pub(crate) fn request_http(&self, repairs: &[crate::policy::Repair]) -> DynHttpClient {
+        let session = match &self.session_id {
+            Some(id) => Cow::Owned(id.clone()),
+            None => Cow::Borrowed(super::client::session_id()),
+        };
         DynHttpClient::new(rig_reqwest::ReqwestClient::from(self.client.clone())).with_middleware(
             RequestOptions {
                 session_header: self.endpoint.session_header,
-                session: super::client::session_id(),
+                session,
                 account: self.chatgpt.as_ref().map(|(account, _)| account.clone()),
                 repairs: repairs.to_vec(),
             },
@@ -23,7 +29,7 @@ impl crate::Backend {
 }
 struct RequestOptions {
     session_header: Option<&'static str>,
-    session: &'static str,
+    session: Cow<'static, str>,
     account: Option<String>,
     repairs: Vec<crate::policy::Repair>,
 }
@@ -37,10 +43,14 @@ impl HttpMiddleware for RequestOptions {
             if let Some(name) = self.session_header {
                 let name = reqwest::header::HeaderName::from_bytes(name.as_bytes())
                     .map_err(rig_core::http_client::Error::permanent)?;
-                headers.insert(
-                    name,
-                    reqwest::header::HeaderValue::from_static(self.session),
-                );
+                let value = match &self.session {
+                    Cow::Borrowed(static_id) => {
+                        reqwest::header::HeaderValue::from_static(static_id)
+                    }
+                    Cow::Owned(id) => reqwest::header::HeaderValue::from_str(id)
+                        .map_err(rig_core::http_client::Error::permanent)?,
+                };
+                headers.insert(name, value);
             }
             if let Some(account) = &self.account {
                 headers.insert(

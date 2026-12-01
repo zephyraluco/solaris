@@ -31,7 +31,11 @@ fn oauth_client() -> Result<reqwest::Client, OAuthError> {
 }
 
 pub(crate) async fn refresh(credential: &Credential) -> Result<Credential, OAuthError> {
-    refresh_with(credential, &rig_reqwest::ReqwestClient::from(oauth_client()?)).await
+    refresh_with(
+        credential,
+        &rig_reqwest::ReqwestClient::from(oauth_client()?),
+    )
+    .await
 }
 
 async fn refresh_with<H: HttpClientExt>(

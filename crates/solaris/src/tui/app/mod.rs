@@ -3092,9 +3092,10 @@ mod tests {
             "something was pasted"
         );
         assert!(
-            app.notifications.current().is_some_and(
-                |(kind, text)| kind == NoticeKind::Warning && text.contains("clipboard is empty")
-            ),
+            app.notifications
+                .current()
+                .is_some_and(|(kind, text)| kind == NoticeKind::Warning
+                    && text.contains("clipboard is empty")),
             "an empty clipboard went unmentioned"
         );
     }
@@ -3553,9 +3554,9 @@ mod tests {
         settle_resources(&mut app).await;
         assert!(app.resources.skills.get("pdf-tools").is_some());
         assert!(
-            app.notifications
-                .current()
-                .is_some_and(|(kind, text)| kind == NoticeKind::Error && text.contains("not reloaded"))
+            app.notifications.current().is_some_and(
+                |(kind, text)| kind == NoticeKind::Error && text.contains("not reloaded")
+            )
         );
     }
 
@@ -3840,7 +3841,10 @@ mod tests {
     }
 
     /// The same, with `reads` sitting on the clipboard for a paste.
-    fn app_with_clipboard_text(reads: Option<&str>, succeeds: bool) -> (App, Rc<RefCell<Vec<String>>>) {
+    fn app_with_clipboard_text(
+        reads: Option<&str>,
+        succeeds: bool,
+    ) -> (App, Rc<RefCell<Vec<String>>>) {
         let backend = fake_backend();
         let quit: QuitFlag = Rc::new(Cell::new(false));
         let queue: OverlayQueue = Rc::new(RefCell::new(Vec::new()));
@@ -3976,9 +3980,10 @@ mod tests {
         assert_eq!(copied.borrow().as_slice(), ["› hello world".to_string()]);
         assert!(!app.quit.get(), "copying a selection must not quit");
         assert!(
-            app.notifications.current().is_some_and(
-                |(kind, text)| kind == NoticeKind::Info && text.contains("copied 13 characters")
-            ),
+            app.notifications
+                .current()
+                .is_some_and(|(kind, text)| kind == NoticeKind::Info
+                    && text.contains("copied 13 characters")),
             "copy notification was not recorded"
         );
     }
@@ -4068,9 +4073,9 @@ mod tests {
 
         assert_eq!(copied.borrow().len(), 1, "the write was attempted");
         assert!(
-            app.notifications
-                .current()
-                .is_some_and(|(kind, text)| kind == NoticeKind::Warning && text.contains("clipboard")),
+            app.notifications.current().is_some_and(
+                |(kind, text)| kind == NoticeKind::Warning && text.contains("clipboard")
+            ),
             "a failed copy went unreported"
         );
     }

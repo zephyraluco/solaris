@@ -9,12 +9,7 @@ use crate::tui::state::Turn;
 use super::single_line;
 
 /// A message the user added while the turn was running.
-pub(super) fn push_steering(
-    out: &mut Vec<Line<'static>>,
-    text: &str,
-    width: usize,
-    theme: &Theme,
-) {
+pub(super) fn push_steering(out: &mut Vec<Line<'static>>, text: &str, width: usize, theme: &Theme) {
     let label = "steered";
     let used = 6 + label.chars().count();
     out.push(Line::from(vec![

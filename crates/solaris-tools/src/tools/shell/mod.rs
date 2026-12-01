@@ -183,10 +183,8 @@ impl ShellRunner for LocalShell {
                 };
             tokio::pin!(deadline);
 
-            // A cancelled turn has to stop a runaway command, so the flag is
-            // polled rather than checked once.
-            let mut ticker = tokio::time::interval(Duration::from_millis(100));
-            ticker.tick().await;
+            let cancel_fut = ctx.cancel.cancelled();
+            tokio::pin!(cancel_fut);
 
             loop {
                 tokio::select! {
@@ -212,11 +210,9 @@ impl ShellRunner for LocalShell {
                         timed_out = true;
                         break;
                     }
-                    _ = ticker.tick() => {
-                        if ctx.is_cancelled() {
-                            cancelled = true;
-                            break;
-                        }
+                    _ = &mut cancel_fut => {
+                        cancelled = true;
+                        break;
                     }
                 }
             }
@@ -251,8 +247,12 @@ impl ShellRunner for LocalShell {
                 return Err(error.to_string());
             }
             let (output, artifact) = buffer.finish().await.map_err(|error| error.to_string())?;
+            let output = match sanitize(&output) {
+                std::borrow::Cow::Borrowed(_) => output,
+                std::borrow::Cow::Owned(clean) => clean,
+            };
             return Ok(ShellOutcome {
-                output: sanitize(&output),
+                output,
                 artifact,
                 code: exit_code(status),
                 timed_out,
@@ -331,7 +331,18 @@ fn exit_code(status: Option<std::process::ExitStatus>) -> Option<i32> {
 /// emits escape sequences and control characters. They mean something to a
 /// terminal and nothing to the model: left in, they misalign the transcript and
 /// spend the output budget on noise.
-fn sanitize(output: &str) -> String {
+fn sanitize(output: &str) -> std::borrow::Cow<'_, str> {
+    // Fast path for clean ASCII output (the common case): pure byte scan, zero allocation.
+    if output
+        .bytes()
+        .all(|b| (0x20..=0x7e).contains(&b) || b == b'\n' || b == b'\t')
+        || !output
+            .chars()
+            .any(|ch| ch == '\u{1b}' || ch == '\r' || is_control(ch))
+    {
+        return std::borrow::Cow::Borrowed(output);
+    }
+
     let mut clean = String::with_capacity(output.len());
     let mut line_start = 0;
     let mut returned = false;
@@ -389,7 +400,7 @@ fn sanitize(output: &str) -> String {
         }
     }
 
-    clean
+    std::borrow::Cow::Owned(clean)
 }
 
 /// Whether `ch` is a control character that carries nothing to read.

@@ -150,13 +150,15 @@ impl Credentials {
         if state.dirty {
             let path = self
                 .path
-                .as_deref()
+                .clone()
                 .ok_or_else(|| BackendError::new("cannot save refreshed OpenAI credentials"))?;
             // Keep rotated credentials in memory on failure so a later request
             // retries saving, not an exchange using the obsolete refresh token.
-            let saved = state
-                .auth
-                .save_refreshed(&state.base, path)
+            let auth = state.auth.clone();
+            let base = state.base.clone();
+            let saved = tokio::task::spawn_blocking(move || auth.save_refreshed(&base, &path))
+                .await
+                .map_err(|error| BackendError::new(error.to_string()))?
                 .map_err(|error| BackendError::new(error.to_string()))?;
             state.base = saved.clone();
             state.auth = saved;
@@ -240,7 +242,9 @@ mod tests {
     use super::*;
     use crate::CredentialSource;
     use rig_core::completion::{CompletionRequest, CompletionResponse, Usage};
-    use rig_core::effect::{Answered, EffectId, EffectKind, FamilyDescriptor, HandlerDescriptor, family};
+    use rig_core::effect::{
+        Answered, EffectId, EffectKind, FamilyDescriptor, HandlerDescriptor, family,
+    };
     use rig_core::message::{Message, Origin};
     use rig_core::serve::{Dispatch, Reply, Serve};
     use std::sync::Mutex as StdMutex;
@@ -314,7 +318,9 @@ mod tests {
             .await
             .into_outcome()
             .await;
-        outcome.map(|_| ()).map_err(|e| BackendError::new(e.message))
+        outcome
+            .map(|_| ())
+            .map_err(|e| BackendError::new(e.message))
     }
 
     fn setup(path: PathBuf, refresh: Refresh) -> (Arc<Credentials>, Arc<StdMutex<Vec<String>>>) {

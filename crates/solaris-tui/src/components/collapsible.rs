@@ -578,7 +578,6 @@ fn clip_line(mut line: Line<'static>, width: usize) -> Line<'static> {
     line
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;

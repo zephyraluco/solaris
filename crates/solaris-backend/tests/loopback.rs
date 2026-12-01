@@ -607,10 +607,7 @@ async fn user_and_tool_images_reach_all_three_rig_protocols_without_journal_meta
                 let mut result = ToolResult::ok(&call, "image result");
                 result.metadata.images.push(image.clone());
                 result.metadata.details = serde_json::json!({"journal": "journal-only-marker"});
-                vec![
-                    harness::tool_use(call),
-                    harness::tool_result(result),
-                ]
+                vec![harness::tool_use(call), harness::tool_result(result)]
             } else {
                 vec![Message::User {
                     content: vec![

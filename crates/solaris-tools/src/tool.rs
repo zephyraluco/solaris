@@ -55,12 +55,41 @@ impl ToolOutput {
 ///
 /// The app holds one of these per turn: when the user cancels, a shell command
 /// in flight has to be killed rather than left running for a model that is no
+#[derive(Debug, Default)]
+struct CancelToken {
+    flag: AtomicBool,
+    notify: tokio::sync::Notify,
+}
+
+impl CancelToken {
+    fn cancel(&self) {
+        self.flag.store(true, Ordering::SeqCst);
+        self.notify.notify_waiters();
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.flag.load(Ordering::SeqCst)
+    }
+
+    async fn cancelled(&self) {
+        loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.is_cancelled() {
+                return;
+            }
+            notified.await;
+        }
+    }
+}
+
 /// longer listening.
 #[derive(Debug, Clone, Default)]
 pub struct Cancel {
-    current: Arc<std::sync::Mutex<Arc<AtomicBool>>>,
-    token: Option<Arc<AtomicBool>>,
-    parents: Arc<Vec<Arc<AtomicBool>>>,
+    current: Arc<std::sync::Mutex<Arc<CancelToken>>>,
+    token: Option<Arc<CancelToken>>,
+    parents: Arc<Vec<Arc<CancelToken>>>,
 }
 
 impl Cancel {
@@ -69,7 +98,7 @@ impl Cancel {
         Self::default()
     }
 
-    fn token(&self) -> Arc<AtomicBool> {
+    fn token(&self) -> Arc<CancelToken> {
         self.token
             .clone()
             .unwrap_or_else(|| Arc::clone(&self.current.lock().unwrap_or_else(|p| p.into_inner())))
@@ -77,14 +106,14 @@ impl Cancel {
 
     /// Stop this generation, or the active generation when used as a controller.
     pub fn cancel(&self) {
-        self.token().store(true, Ordering::Release);
+        self.token().cancel();
     }
 
     /// Start a new generation without reviving old workers.
     pub fn begin_turn(&self) -> Self {
-        let token = Arc::new(AtomicBool::new(false));
+        let token = Arc::new(CancelToken::default());
         let mut current = self.current.lock().unwrap_or_else(|p| p.into_inner());
-        current.store(true, Ordering::Release);
+        current.cancel();
         *current = Arc::clone(&token);
         Self {
             current: Arc::clone(&self.current),
@@ -100,11 +129,21 @@ impl Cancel {
 
     /// Whether this generation has been cancelled.
     pub fn is_cancelled(&self) -> bool {
-        self.token().load(Ordering::Acquire)
-            || self
-                .parents
-                .iter()
-                .any(|parent| parent.load(Ordering::Acquire))
+        self.token().is_cancelled() || self.parents.iter().any(|parent| parent.is_cancelled())
+    }
+
+    /// Wait until this generation (or any parent generation) is cancelled.
+    pub async fn cancelled(&self) {
+        let token = self.token();
+        if self.parents.is_empty() {
+            token.cancelled().await;
+            return;
+        }
+        let futures: Vec<_> = std::iter::once(token)
+            .chain(self.parents.iter().cloned())
+            .map(|t| Box::pin(async move { t.cancelled().await }))
+            .collect();
+        let _ = futures::future::select_all(futures).await;
     }
 
     /// Independent cancellation that still observes its parent's generation.
@@ -384,5 +423,25 @@ mod tests {
         let clone = cancel.clone();
         assert!(cancel.is_cancelled());
         assert!(clone.is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn cancelled_future_wakes_immediately_and_through_parent() {
+        let already = Cancel::new();
+        already.cancel();
+        already.cancelled().await;
+
+        let parent = Cancel::new();
+        let child = parent.child();
+        let trigger = parent.clone();
+        let waiter = tokio::spawn(async move {
+            child.cancelled().await;
+        });
+        tokio::task::yield_now().await;
+        trigger.cancel();
+        tokio::time::timeout(std::time::Duration::from_secs(1), waiter)
+            .await
+            .expect("child should wake when parent cancels")
+            .expect("waiter task should succeed");
     }
 }

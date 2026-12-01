@@ -653,7 +653,6 @@ impl Selection {
     }
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -104,13 +104,19 @@ async fn run_local(
     let mut err_open = true;
     let mut out_block = [0; 8192];
     let mut err_block = [0; 8192];
-    let mut ticker = tokio::time::interval(std::time::Duration::from_millis(50));
+    let cancelled = cancel.cancelled();
+    tokio::pin!(cancelled);
     let deadline = tokio::time::sleep(std::time::Duration::from_secs(60));
     tokio::pin!(deadline);
     let mut exceeded = false;
     let mut failure = None;
     while out_open || err_open {
         tokio::select! {
+            biased;
+            _ = &mut cancelled => {
+                failure = Some("search cancelled".into());
+                break;
+            }
             bytes = stdout.read(&mut out_block), if out_open => match bytes {
                 Ok(0) => out_open = false,
                 Ok(n) => {
@@ -141,10 +147,6 @@ async fn run_local(
                     break;
                 }
             },
-            _ = ticker.tick() => if cancel.is_cancelled() {
-                failure = Some("search cancelled".into());
-                break;
-            },
             _ = &mut deadline => {
                 failure = Some("search exceeded 60 seconds".into());
                 break;
@@ -158,13 +160,11 @@ async fn run_local(
     let status = loop {
         tokio::select! {
             status = child.wait() => break status.map_err(|error| error.to_string())?,
-            _ = ticker.tick(), if failure.is_none() => {
-                if cancel.is_cancelled() {
-                    failure = Some("search cancelled".into());
-                    crate::process::kill_tree(pid).await;
-                    let _ = child.kill().await;
-                }
-            },
+            _ = &mut cancelled, if failure.is_none() => {
+                failure = Some("search cancelled".into());
+                crate::process::kill_tree(pid).await;
+                let _ = child.kill().await;
+            }
             _ = &mut deadline => {
                 crate::process::kill_tree(pid).await;
                 let _ = child.kill().await;
