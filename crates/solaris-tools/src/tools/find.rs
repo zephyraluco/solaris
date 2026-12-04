@@ -118,6 +118,11 @@ impl Tool for FindTool {
         paths.sort_by_key(|path| path.to_lowercase());
 
         if paths.is_empty() {
+            if output.truncated {
+                return ToolOutput::ok(
+                    "[search output truncated at the 2 MiB capture limit; narrow the query]",
+                );
+            }
             return ToolOutput::ok(format!("no paths match `{pattern}` in {search_path}"));
         }
 
@@ -125,6 +130,11 @@ impl Tool for FindTool {
         if paths.len() > limit {
             notices.push(format!("stopped at {limit} paths; raise `limit` for more"));
             paths.truncate(limit);
+        }
+        if output.truncated {
+            notices.push(
+                "search output truncated at the 2 MiB capture limit; narrow the query".to_string(),
+            );
         }
 
         let listing = paths.join("\n");
@@ -149,14 +159,19 @@ fn fd_args(pattern: &str, search_path: &str) -> Vec<String> {
     let mut args = vec![
         "--color=never".to_string(),
         "--hidden".to_string(),
+        "--exclude".to_string(),
+        ".git".to_string(),
         "--no-require-git".to_string(),
         "--glob".to_string(),
     ];
     // fd matches a glob against the file name unless told to consider the whole
-    // path, which is what a pattern containing `/` is asking for.
-    if pattern.contains('/') {
+    // path, which is what a pattern containing a path separator is asking for.
+    if pattern.contains('/') || pattern.contains('\\') {
         args.push("--full-path".to_string());
     }
+    // `--` so a pattern or path that starts with `-` is never parsed as a flag
+    // (for example, `fd --exec=...`).
+    args.push("--".to_string());
     args.push(pattern.to_string());
     args.push(search_path.to_string());
     args
@@ -190,12 +205,23 @@ mod tests {
             vec![
                 "--color=never",
                 "--hidden",
+                "--exclude",
+                ".git",
                 "--no-require-git",
                 "--glob",
+                "--",
                 "*.rs",
                 ".",
             ]
         );
+    }
+
+    #[test]
+    fn a_flag_like_pattern_is_separated_by_double_dash() {
+        let args = fd_args("--exec=echo", ".");
+        let separator = args.iter().position(|arg| arg == "--").expect("--");
+        assert_eq!(args[separator + 1], "--exec=echo");
+        assert_eq!(args[separator + 2], ".");
     }
 
     #[test]

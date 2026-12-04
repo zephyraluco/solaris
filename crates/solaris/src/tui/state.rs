@@ -292,26 +292,20 @@ impl NotificationQueue {
 
     /// Queue an informational notice (expires after 3 s).
     pub fn info(&mut self, text: impl Into<String>) {
-        self.push(NoticeKind::Info, text, false, Duration::from_secs(3));
+        self.push(NoticeKind::Info, text, false);
     }
 
     /// Queue a warning (expires after 5 s).
     pub fn warning(&mut self, text: impl Into<String>) {
-        self.push(NoticeKind::Warning, text, false, Duration::from_secs(5));
+        self.push(NoticeKind::Warning, text, false);
     }
 
     /// Queue an error. Errors persist until cleared.
     pub fn error(&mut self, text: impl Into<String>) {
-        self.entries.push_back(Notice {
-            kind: NoticeKind::Error,
-            text: text.into(),
-            created: Instant::now(),
-            persistent: true,
-        });
+        self.push(NoticeKind::Error, text, true);
     }
 
-    fn push(&mut self, kind: NoticeKind, text: impl Into<String>, persistent: bool, ttl: Duration) {
-        let _ = ttl;
+    fn push(&mut self, kind: NoticeKind, text: impl Into<String>, persistent: bool) {
         self.entries.push_back(Notice {
             kind,
             text: text.into(),

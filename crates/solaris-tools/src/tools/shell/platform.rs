@@ -127,14 +127,17 @@ pub(super) fn is_powershell_program(program: &Path) -> bool {
         })
 }
 
-pub(super) fn flags_for_program(program: &Path) -> &'static [&'static str] {
-    if is_powershell_program(program) {
-        POWERSHELL_FLAGS
-    } else if program
+pub(super) fn is_cmd_program(program: &Path) -> bool {
+    program
         .file_stem()
         .and_then(|stem| stem.to_str())
         .is_some_and(|stem| stem.eq_ignore_ascii_case("cmd"))
-    {
+}
+
+pub(super) fn flags_for_program(program: &Path) -> &'static [&'static str] {
+    if is_powershell_program(program) {
+        POWERSHELL_FLAGS
+    } else if is_cmd_program(program) {
         &["/C"]
     } else {
         &["-c"]
@@ -143,6 +146,9 @@ pub(super) fn flags_for_program(program: &Path) -> &'static [&'static str] {
 
 pub(super) fn prepare_command(program: &Path, command: &str, prefix: Option<&str>) -> String {
     let body = match prefix.map(str::trim).filter(|value| !value.is_empty()) {
+        // `cmd.exe /C` truncates at the first newline, so chain prefix and
+        // command with `&&` instead of `\n`.
+        Some(prefix) if is_cmd_program(program) => format!("{prefix} && {command}"),
         Some(prefix) => format!("{prefix}\n{command}"),
         None => command.to_owned(),
     };

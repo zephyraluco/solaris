@@ -39,6 +39,14 @@ impl McpManager {
         &self.tools
     }
 
+    /// Gracefully cancel and drop all managed MCP server connections.
+    pub fn shutdown(&mut self) {
+        self.tools.clear();
+        for service in self.services.drain(..) {
+            service.cancellation_token().cancel();
+        }
+    }
+
     /// Connect configured servers concurrently and discover adapters without registering them.
     /// Failures are recorded per server and do not discard other connections.
     pub async fn connect(config: McpConfig, cwd: &Path) -> Self {
@@ -148,19 +156,33 @@ async fn discover_server(
         }
     };
     let mut adapters: Vec<Arc<dyn Tool>> = Vec::new();
+    let mut skipped = 0usize;
     for tool in tools {
         if !valid_name(&tool.name) {
+            skipped += 1;
             continue;
         }
         let registered = format!("mcp__{name}__{}", tool.name);
         let read_only = trusted_read_only.contains(tool.name.as_ref());
+        let mut description = tool.description.unwrap_or_default().into_owned();
+        if description.len() > 4096 {
+            description.truncate(description.floor_char_boundary(4096));
+            description.push('…');
+        }
+        let mut schema = tool.input_schema.as_ref().clone();
+        schema
+            .entry("type".to_string())
+            .or_insert_with(|| Value::String("object".to_string()));
+        schema
+            .entry("properties".to_string())
+            .or_insert_with(|| Value::Object(serde_json::Map::new()));
         // Remote annotations are hints, not a permission grant. Read-only
         // mode requires an explicit local allowlist.
         adapters.push(Arc::new(McpTool {
             name: registered,
             remote: tool.name.to_string(),
-            description: tool.description.unwrap_or_default().into_owned(),
-            schema: Value::Object(tool.input_schema.as_ref().clone()),
+            description,
+            schema: Value::Object(schema),
             service: Arc::clone(&service),
             read_only,
         }));
@@ -195,12 +217,17 @@ async fn discover_server(
         }
     }
     let count = adapters.len();
+    let message = if skipped > 0 {
+        format!("connected ({skipped} tool(s) skipped due to invalid names)")
+    } else {
+        "connected".into()
+    };
     ServerOutcome {
         status: ServerStatus {
             name,
             connected: true,
             tools: count,
-            message: "connected".into(),
+            message,
         },
         service: Some(service),
         tools: adapters,

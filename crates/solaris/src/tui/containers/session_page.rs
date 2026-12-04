@@ -43,7 +43,7 @@ impl SessionContainer {
         session: &mut SessionState,
         theme: &Theme,
         spinner: Option<u16>,
-        welcome: &WelcomeData,
+        welcome: Option<&WelcomeData>,
         selection: &SelectionHandle,
         notice: Option<(NoticeKind, &str)>,
     ) {

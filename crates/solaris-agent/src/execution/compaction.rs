@@ -51,6 +51,31 @@ async fn run_summary(
     rig_memory::summary_text(&response, "compaction").ok()
 }
 
+fn summary_spec(
+    provider: rig_core::providers::registry::ProviderId,
+    caps: &solaris_backend::ModelCapabilities,
+    fallback_window: u32,
+) -> rig_core::catalog::ModelSpec {
+    let mut spec = rig_core::catalog::ModelSpec::new(provider, "session");
+    spec.context_window = caps
+        .context_window
+        .or((fallback_window > 0).then_some(fallback_window));
+    spec.max_input_tokens = caps.max_input;
+    spec.max_output_tokens = caps.max_output.or(caps.output_budget);
+    spec
+}
+
+async fn prepare_client(
+    inner: &Arc<dyn ModelConnector>,
+    cancel: &Cancel,
+) -> Option<solaris_backend::ModelClient> {
+    tokio::select! {
+        biased;
+        _ = wait_for_cancel(cancel) => None,
+        result = Arc::clone(inner).model_client() => result.ok(),
+    }
+}
+
 pub(super) async fn compact_memory(
     inner: &Arc<dyn ModelConnector>,
     cancel: &Cancel,
@@ -76,24 +101,16 @@ pub(super) async fn compact_memory(
         Ok(provider) => provider,
         Err(_) => return outcome,
     };
-    let client = tokio::select! {
-        biased;
-        _ = wait_for_cancel(cancel) => return outcome,
-        result = Arc::clone(inner).model_client() => match result { Ok(client) => client, Err(_) => return outcome },
-    };
-    // A catalog or credential refresh may have happened while preparing the
-    // connection. Build the actual summary from that connection's fixed facts.
-    let caps = client.capabilities();
-    let mut spec = rig_core::catalog::ModelSpec::new(provider, "session");
-    spec.context_window = caps
-        .context_window
-        .or((fallback_window > 0).then_some(fallback_window));
-    spec.max_input_tokens = caps.max_input;
-    spec.max_output_tokens = caps.max_output.or(caps.output_budget);
 
     let history_summary = if plan.to_summarize.is_empty() {
         rig_memory::no_history(plan.previous.as_ref())
     } else {
+        // Prepare a dedicated `ModelClient` per completion so each request gets
+        // its own settlement handle and billing id.
+        let Some(client) = prepare_client(inner, cancel).await else {
+            return outcome;
+        };
+        let spec = summary_spec(provider, &client.capabilities(), fallback_window);
         let conversation_text = rig_memory::serialize_conversation(&plan.to_summarize);
         let prompt = match plan
             .previous
@@ -125,6 +142,12 @@ pub(super) async fn compact_memory(
     let summary = if plan.turn_prefix.is_empty() {
         history_summary
     } else {
+        // Request a fresh `ModelClient` for the split-turn prefix summary rather
+        // than reusing the already-settled history client.
+        let Some(client) = prepare_client(inner, cancel).await else {
+            return outcome;
+        };
+        let spec = summary_spec(provider, &client.capabilities(), fallback_window);
         let Ok(request) = rig_memory::turn_prefix_request(&plan.turn_prefix, "", &spec, None)
         else {
             return outcome;
@@ -156,11 +179,13 @@ pub(crate) async fn compact_now(
     inner: &Arc<dyn ModelConnector>,
     conversation: &Conversation,
     config: Compaction,
+    fallback_window: u32,
     cancel: &Cancel,
 ) -> Option<usize> {
     if !config.enabled {
         return None;
     }
-    let outcome = compact_memory(inner, cancel, conversation, config, 0, false).await;
+    let outcome =
+        compact_memory(inner, cancel, conversation, config, fallback_window, false).await;
     outcome.text.map(|_| outcome.dropped)
 }

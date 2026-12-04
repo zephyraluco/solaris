@@ -77,7 +77,7 @@ impl TranscriptContainer {
         session: &mut SessionState,
         theme: &Theme,
         spinner: Option<u16>,
-        welcome: &WelcomeData,
+        welcome: Option<&WelcomeData>,
         selection: &SelectionHandle,
     ) {
         self.last_area = area;
@@ -85,7 +85,9 @@ impl TranscriptContainer {
             return;
         }
 
-        let lines = self.view.lines(session, area, theme, spinner, welcome);
+        let lines = self
+            .view
+            .lines_with_optional_welcome(session, area, theme, spinner, welcome);
 
         let visible = area.height as usize;
         let max_scroll = lines.len().saturating_sub(visible);

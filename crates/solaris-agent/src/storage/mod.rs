@@ -120,6 +120,8 @@ impl SessionStore {
             ON records(session_id, json_extract(data,'$.request_id'))
             WHERE json_extract(data,'$.type')='usage';
             CREATE INDEX IF NOT EXISTS runtime_event_sequences ON records(session_id,json_extract(data,'$.envelope.sequence')) WHERE json_extract(data,'$.type')='runtime_event';
+            CREATE INDEX IF NOT EXISTS records_session_prompt ON records(session_id, seq) WHERE json_extract(data,'$.type')='prompt';
+            CREATE INDEX IF NOT EXISTS records_session_billing ON records(session_id, seq) WHERE json_extract(data,'$.type') IN ('usage','cleared');
             CREATE TABLE IF NOT EXISTS memory_checkpoints (
                 id TEXT PRIMARY KEY, session_id TEXT NOT NULL REFERENCES sessions(id),
                 log TEXT NOT NULL, offset INTEGER NOT NULL, length INTEGER NOT NULL,
@@ -197,7 +199,8 @@ impl SessionStore {
             use std::os::unix::fs::OpenOptionsExt;
             options.mode(0o600);
         }
-        let lease = options.open(self.directory.join(format!("{id}.lock")))?;
+        let lock_path = self.directory.join(format!("{id}.lock"));
+        let lease = options.open(&lock_path)?;
         lease.try_lock_exclusive().map_err(|_| {
             StoreError::Invalid("session is already open in another process".into())
         })?;
@@ -208,6 +211,9 @@ impl SessionStore {
             })
             .optional()?;
         let Some(status) = status else {
+            let _ = fs2::FileExt::unlock(&lease);
+            drop(lease);
+            let _ = std::fs::remove_file(&lock_path);
             return Err(StoreError::Invalid("session not found".into()));
         };
         let journal = Arc::new(SessionJournal {
@@ -254,12 +260,23 @@ impl SessionStore {
         let data = statement
             .query_map([id], |row| row.get::<_, String>(0))?
             .collect::<Result<Vec<_>, _>>()?;
-        let mut records = Vec::new();
-        for text in data {
-            let value: serde_json::Value = serde_json::from_str(&text)?;
-            records.push(serde_json::from_value(value)?);
-        }
-        Ok(records)
+        data.into_iter()
+            .map(|text| serde_json::from_str(&text).map_err(StoreError::from))
+            .collect()
+    }
+
+    /// Read only the billing-relevant records (`usage` and `cleared`) for a session.
+    pub(crate) fn billing_records(&self, id: &str) -> Result<Vec<SessionRecord>, StoreError> {
+        let connection = self.lock()?;
+        let mut statement = connection.prepare(
+            "SELECT data FROM records WHERE session_id=?1 AND json_extract(data,'$.type') IN ('usage','cleared') ORDER BY seq",
+        )?;
+        let data = statement
+            .query_map([id], |row| row.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        data.into_iter()
+            .map(|text| serde_json::from_str(&text).map_err(StoreError::from))
+            .collect()
     }
 }
 

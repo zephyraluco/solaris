@@ -22,7 +22,8 @@ pub(crate) fn read_with_cancel(
     if cancel.is_some_and(Cancel::is_cancelled) {
         return Err(io::Error::other("tool cancelled"));
     }
-    let metadata = std::fs::metadata(path)?;
+    let mut file = std::fs::File::open(path)?;
+    let metadata = file.metadata()?;
     if !metadata.is_file() {
         return Err(io::Error::other("not a regular file"));
     }
@@ -31,17 +32,23 @@ pub(crate) fn read_with_cancel(
             "file exceeds the {limit} byte input limit"
         )));
     }
-    let mut bytes = Vec::new();
-    std::fs::File::open(path)?
-        .take((limit + 1) as u64)
-        .read_to_end(&mut bytes)?;
-    if cancel.is_some_and(Cancel::is_cancelled) {
-        return Err(io::Error::other("tool cancelled"));
-    }
-    if bytes.len() > limit {
-        return Err(io::Error::other(format!(
-            "file exceeds the {limit} byte input limit"
-        )));
+    let initial = usize::try_from(metadata.len()).unwrap_or(0).min(limit);
+    let mut bytes = Vec::with_capacity(initial);
+    let mut chunk = [0u8; 64 * 1024];
+    loop {
+        if cancel.is_some_and(Cancel::is_cancelled) {
+            return Err(io::Error::other("tool cancelled"));
+        }
+        let read = file.read(&mut chunk)?;
+        if read == 0 {
+            break;
+        }
+        if bytes.len().saturating_add(read) > limit {
+            return Err(io::Error::other(format!(
+                "file exceeds the {limit} byte input limit"
+            )));
+        }
+        bytes.extend_from_slice(&chunk[..read]);
     }
     Ok(bytes)
 }

@@ -20,8 +20,10 @@
 use crate::{SessionJournal, SessionRecord, StoreError};
 use std::sync::{
     Arc, Mutex, RwLock,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
 };
+
+const UNKNOWN_LEN: usize = usize::MAX;
 
 #[cfg(test)]
 use rig_core::message::Message;
@@ -37,6 +39,7 @@ pub(crate) struct Conversation {
     failure: Mutex<Option<String>>,
     billing: Mutex<crate::UsageTotals>,
     billed: Mutex<std::collections::HashSet<String>>,
+    cached_len: AtomicUsize,
 }
 
 pub(crate) struct ProjectionGuard<'a>(&'a Conversation);
@@ -59,6 +62,7 @@ impl Default for Conversation {
             failure: Mutex::new(None),
             billing: Mutex::new(Default::default()),
             billed: Default::default(),
+            cached_len: AtomicUsize::new(0),
         }
     }
 }
@@ -77,7 +81,8 @@ impl Conversation {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .clear();
-        let records = journal.store().records(journal.id())?;
+        self.cached_len.store(UNKNOWN_LEN, Ordering::Release);
+        let records = journal.store().billing_records(journal.id())?;
         let billing = crate::UsageTotals::restore(&records);
         *self.billed.lock().unwrap_or_else(|p| p.into_inner()) = records
             .iter()
@@ -176,7 +181,13 @@ impl Conversation {
         rig_core::conversation::pairing::validate(&history).map_err(|error| error.to_string())?;
         let suffix = history.into_iter().skip(prefix.len()).collect::<Vec<_>>();
         base.extend(suffix);
-        rig_memory::save(&self.storage(), "conversation", base).map_err(|error| error.to_string())
+        let result = rig_memory::save(&self.storage(), "conversation", base)
+            .map_err(|error| error.to_string());
+        if result.is_ok() {
+            self.cached_len
+                .store(base.messages().len(), Ordering::Release);
+        }
+        result
     }
 
     pub(crate) fn failed(&self, error: impl std::fmt::Display) {
@@ -197,8 +208,16 @@ impl Conversation {
         }
     }
     pub(crate) fn len(&self) -> usize {
+        let cached = self.cached_len.load(Ordering::Acquire);
+        if cached != UNKNOWN_LEN {
+            return cached;
+        }
         match self.native() {
-            Ok(native) => native.messages().len(),
+            Ok(native) => {
+                let len = native.messages().len();
+                self.cached_len.store(len, Ordering::Release);
+                len
+            }
             Err(error) => {
                 self.failed(error);
                 0
@@ -377,6 +396,8 @@ impl Conversation {
             }
             native.set_entries(entries, Author::plugin("solaris"));
             rig_memory::save(&self.storage(), "conversation", &mut native)?;
+            self.cached_len
+                .store(native.messages().len(), Ordering::Release);
             Ok(())
         })();
         if let Err(error) = result {
@@ -452,6 +473,8 @@ impl Conversation {
                 return;
             }
         };
+        self.cached_len
+            .store(native.messages().len(), Ordering::Release);
         let headers = self.headers.lock().unwrap_or_else(|p| p.into_inner());
         let mut projections = self.projections.lock().unwrap_or_else(|p| p.into_inner());
         let snapshots = headers

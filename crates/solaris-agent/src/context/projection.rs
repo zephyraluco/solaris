@@ -89,7 +89,7 @@ impl Projection {
             || !prefix
                 .iter()
                 .zip(messages)
-                .all(|(left, right)| left == right)
+                .all(|(left, right)| Arc::ptr_eq(left, right) || left == right)
         {
             *self = Self::default();
         }

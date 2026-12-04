@@ -20,7 +20,9 @@ pub(crate) async fn lock_path(path: &Path) -> std::io::Result<PathBuf> {
         .await
         .map_err(std::io::Error::other)??;
     #[cfg(windows)]
-    let path = PathBuf::from(path.to_string_lossy().to_lowercase());
+    let path = PathBuf::from(
+        crate::environment::ExecutionEnvironment.comparison_path(&path.to_string_lossy()),
+    );
     Ok(path)
 }
 
@@ -33,7 +35,7 @@ pub(crate) async fn lock_path(path: &Path) -> std::io::Result<PathBuf> {
 /// the table, because a session may touch any number of paths.
 #[derive(Debug, Default)]
 pub struct FileMutationQueue {
-    locks: Mutex<HashMap<PathBuf, Weak<Mutex<()>>>>,
+    locks: std::sync::Mutex<HashMap<PathBuf, Weak<Mutex<()>>>>,
 }
 
 impl FileMutationQueue {
@@ -51,7 +53,7 @@ impl FileMutationQueue {
         F: FnOnce() -> Fut,
         Fut: Future<Output = T>,
     {
-        let lock = self.lock_for(path).await;
+        let lock = self.lock_for(path);
         let _guard = lock.lock().await;
         f().await
     }
@@ -61,8 +63,8 @@ impl FileMutationQueue {
     /// A failed upgrade is what makes handing out a fresh lock safe: it means no
     /// caller holds a lock for this path, running or waiting, so the new one
     /// cannot overlap anybody.
-    async fn lock_for(&self, path: &Path) -> Arc<Mutex<()>> {
-        let mut locks = self.locks.lock().await;
+    fn lock_for(&self, path: &Path) -> Arc<Mutex<()>> {
+        let mut locks = self.locks.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(lock) = locks.get(path).and_then(Weak::upgrade) {
             return lock;
         }
@@ -81,8 +83,8 @@ impl FileMutationQueue {
     /// Test-only, but the count is the point of the weak table: nothing else
     /// would notice it growing with every path a session ever touched.
     #[cfg(test)]
-    async fn tracked_paths(&self) -> usize {
-        self.locks.lock().await.len()
+    fn tracked_paths(&self) -> usize {
+        self.locks.lock().unwrap_or_else(|p| p.into_inner()).len()
     }
 }
 
@@ -140,7 +142,7 @@ mod tests {
 
         // Every call sweeps the paths nobody holds any more, so what is left is
         // what is in use rather than everything the session ever touched.
-        assert_eq!(queue.tracked_paths().await, 1, "the dead entries were kept");
+        assert_eq!(queue.tracked_paths(), 1, "the dead entries were kept");
     }
 
     #[tokio::test]
@@ -203,5 +205,15 @@ mod tests {
             ],
             "{log:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn lock_path_is_stable_before_and_after_file_creation() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join("new_file.txt");
+        let before = lock_path(&file).await.expect("before creation");
+        std::fs::write(&file, "hello").expect("write file");
+        let after = lock_path(&file).await.expect("after creation");
+        assert_eq!(before, after);
     }
 }

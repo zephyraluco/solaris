@@ -105,20 +105,22 @@ impl Tool for ReadTool {
             Ok(bytes) => bytes,
             Err(error) => return ToolOutput::error(format!("could not read {path}: {error}")),
         };
-        match crate::image::from_bytes(&bytes) {
-            Ok(Some(image)) => {
-                if !ctx.images_enabled {
-                    return ToolOutput::error(
-                        "this model has no confirmed image input support; choose a vision model or configure models.json",
-                    );
-                }
-                let mut output =
-                    ToolOutput::ok(format!("Read image {path} ({})", image.media_type));
-                output.metadata.images.push(image);
-                return output;
+        if crate::image::detect_media_type(&bytes).is_some() {
+            if !ctx.images_enabled {
+                return ToolOutput::error(
+                    "this model has no confirmed image input support; choose a vision model or configure models.json",
+                );
             }
-            Ok(None) => {}
-            Err(error) => return ToolOutput::error(format!("could not read {path}: {error}")),
+            match crate::image::from_bytes(&bytes) {
+                Ok(Some(image)) => {
+                    let mut output =
+                        ToolOutput::ok(format!("Read image {path} ({})", image.media_type));
+                    output.metadata.images.push(image);
+                    return output;
+                }
+                Ok(None) => {}
+                Err(error) => return ToolOutput::error(format!("could not read {path}: {error}")),
+            }
         }
 
         let text = match String::from_utf8(bytes) {

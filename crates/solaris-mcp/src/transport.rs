@@ -65,6 +65,10 @@ async fn connect_stdio(
         .current_dir(cwd)
         .stderr(std::process::Stdio::null())
         .kill_on_drop(true);
+    #[cfg(unix)]
+    process.process_group(0);
+    #[cfg(windows)]
+    process.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     let transport = TokioChildProcess::builder(process)
         .stderr(std::process::Stdio::null())
         .spawn()
@@ -75,16 +79,31 @@ async fn connect_stdio(
         .map_err(|_| "MCP initialization failed".into())
 }
 
+fn is_loopback_http(parsed: &reqwest::Url) -> bool {
+    if parsed.scheme() != "http" {
+        return false;
+    }
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    let addr = host
+        .strip_prefix('[')
+        .and_then(|value| value.strip_suffix(']'))
+        .unwrap_or(host);
+    addr.parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback())
+}
+
 async fn connect_http(
     url: String,
     auth: Option<String>,
     headers: BTreeMap<String, String>,
 ) -> Result<RunningService<RoleClient, ()>, String> {
     let parsed = reqwest::Url::parse(&url).map_err(|_| "invalid MCP URL")?;
-    if parsed.scheme() != "https"
-        && !(parsed.scheme() == "http"
-            && matches!(parsed.host_str(), Some("localhost" | "127.0.0.1" | "::1")))
-    {
+    if parsed.scheme() != "https" && !is_loopback_http(&parsed) {
         return Err("MCP HTTP requires HTTPS except on loopback".into());
     }
     if !parsed.username().is_empty() || parsed.password().is_some() || parsed.query().is_some() {
@@ -143,4 +162,26 @@ pub(crate) async fn discover_tools(
         }
     }
     Err("too many discovery pages".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_loopback_http;
+
+    #[test]
+    fn loopback_http_accepts_ipv4_ipv6_and_localhost_only() {
+        for url in [
+            "http://localhost:8080/mcp",
+            "http://LOCALHOST/mcp",
+            "http://127.0.0.1:8080/mcp",
+            "http://[::1]:8080/mcp",
+        ] {
+            let parsed = reqwest::Url::parse(url).expect("valid url");
+            assert!(is_loopback_http(&parsed), "should accept {url}");
+        }
+        for url in ["http://example.com/mcp", "http://192.168.1.1/mcp"] {
+            let parsed = reqwest::Url::parse(url).expect("valid url");
+            assert!(!is_loopback_http(&parsed), "should reject {url}");
+        }
+    }
 }

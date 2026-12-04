@@ -6,13 +6,16 @@
 //!
 //! `Ctrl+U` / `Ctrl+W` delete backwards.
 
+use std::collections::HashMap;
+
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 mod render;
-use render::wrap_chars;
+use render::wrap_atoms;
 
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
+use unicode_width::UnicodeWidthChar;
 
 use crate::component::{Component, KeyResult, MouseResult};
 use crate::util::{display_width, rect_contains};
@@ -30,6 +33,8 @@ const CONTINUATION: &str = "  ";
 const MAX_UNDO: usize = 200;
 /// Maximum number of persisted input history entries.
 const MAX_HISTORY: usize = 500;
+/// Single-line pastes at or above this character length collapse into a badge.
+const PASTE_COLLAPSE_CHAR_THRESHOLD: usize = 800;
 
 /// A slash command offered by the editor's completion popup.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -65,6 +70,7 @@ pub struct EditorStyles {
     pub completion: Style,
     pub completion_selected: Style,
     pub cursor: Style,
+    pub pasted: Style,
 }
 
 impl Default for EditorStyles {
@@ -78,28 +84,49 @@ impl Default for EditorStyles {
             completion: Style::default(),
             completion_selected: Style::default().add_modifier(Modifier::BOLD),
             cursor: Style::default().add_modifier(Modifier::REVERSED),
+            pasted: Style::default().add_modifier(Modifier::BOLD),
         }
     }
 }
 
-type Snapshot = (Vec<Vec<char>>, usize, usize);
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct PasteEntry {
+    pub(super) number: u64,
+    pub(super) content: String,
+    pub(super) label: String,
+}
 
-struct DisplayLine {
-    text: String,
-    logical: usize,
-    start: usize,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Atom {
+    Char(char),
+    Paste(u64),
+}
+
+type Snapshot = (Vec<Vec<Atom>>, usize, usize);
+
+pub(super) struct DisplayRun {
+    pub(super) text: String,
+    pub(super) is_paste: bool,
+}
+
+pub(super) struct DisplayLine {
+    pub(super) runs: Vec<DisplayRun>,
+    pub(super) logical: usize,
+    pub(super) start: usize,
+    pub(super) end: usize,
 }
 
 /// The prompt input widget.
 pub struct Editor {
-    lines: Vec<Vec<char>>,
+    lines: Vec<Vec<Atom>>,
+    pastes: HashMap<u64, PasteEntry>,
+    next_paste_id: u64,
     cursor_row: usize,
     cursor_col: usize,
     preferred_col: Option<usize>,
     history: Vec<String>,
     history_cursor: Option<usize>,
-    history_stash: Option<String>,
-    kill_ring: Vec<String>,
+    history_stash: Option<Snapshot>,
     undo: Vec<Snapshot>,
     redo: Vec<Snapshot>,
     submitted: Option<String>,
@@ -129,13 +156,14 @@ impl Editor {
     pub fn new() -> Self {
         Self {
             lines: vec![Vec::new()],
+            pastes: HashMap::new(),
+            next_paste_id: 1,
             cursor_row: 0,
             cursor_col: 0,
             preferred_col: None,
             history: Vec::new(),
             history_cursor: None,
             history_stash: None,
-            kill_ring: Vec::new(),
             undo: Vec::new(),
             redo: Vec::new(),
             submitted: None,
@@ -179,13 +207,25 @@ impl Editor {
         self.focused = focused;
     }
 
-    /// The current text, with lines joined by `\n`.
+    /// The current text, with lines joined by `\n` and collapsed pastes expanded.
     pub fn text(&self) -> String {
-        self.lines
-            .iter()
-            .map(|line| line.iter().collect::<String>())
-            .collect::<Vec<_>>()
-            .join("\n")
+        let mut out = String::new();
+        for (row_index, line) in self.lines.iter().enumerate() {
+            if row_index > 0 {
+                out.push('\n');
+            }
+            for atom in line {
+                match atom {
+                    Atom::Char(ch) => out.push(*ch),
+                    Atom::Paste(id) => {
+                        if let Some(entry) = self.pastes.get(id) {
+                            out.push_str(&entry.content);
+                        }
+                    }
+                }
+            }
+        }
+        out
     }
 
     /// Replace the text and move the cursor to the end.
@@ -245,13 +285,37 @@ impl Editor {
         self.history_stash = None;
     }
 
-    /// Insert pasted text, honouring embedded newlines.
+    /// Insert pasted text.
+    ///
+    /// Multi-line pastes and long single-line pastes collapse into a Claude-style
+    /// `[Pasted text #1 +N lines]` badge that expands to the full text on submit.
     pub fn insert_paste(&mut self, text: &str) {
         if text.is_empty() {
             return;
         }
         self.record_undo();
         let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+        let line_count = paste_line_count(&normalized);
+        let char_count = normalized.chars().count();
+        if line_count >= 2 || char_count >= PASTE_COLLAPSE_CHAR_THRESHOLD {
+            let id = self.next_paste_id;
+            self.next_paste_id = self.next_paste_id.wrapping_add(1);
+            let number = self.next_visible_paste_number();
+            let label = format_paste_label(number, line_count);
+            self.pastes.insert(
+                id,
+                PasteEntry {
+                    number,
+                    content: normalized,
+                    label,
+                },
+            );
+            self.lines[self.cursor_row].insert(self.cursor_col, Atom::Paste(id));
+            self.cursor_col += 1;
+            self.preferred_col = None;
+            self.bump();
+            return;
+        }
         let mut parts = normalized.split('\n');
         if let Some(first) = parts.next() {
             self.insert_str_raw(first);
@@ -288,10 +352,33 @@ impl Editor {
         self.bump();
     }
 
+    fn next_visible_paste_number(&self) -> u64 {
+        self.lines
+            .iter()
+            .flatten()
+            .filter_map(|atom| match atom {
+                Atom::Paste(id) => self.pastes.get(id).map(|entry| entry.number),
+                Atom::Char(_) => None,
+            })
+            .max()
+            .unwrap_or(0)
+            + 1
+    }
+
+    pub(super) fn atom_width(&self, atom: Atom) -> usize {
+        match atom {
+            Atom::Char(ch) => ch.width().unwrap_or(0),
+            Atom::Paste(id) => self
+                .pastes
+                .get(&id)
+                .map_or(0, |entry| display_width(&entry.label)),
+        }
+    }
+
     fn set_text_untracked(&mut self, text: &str) {
         self.lines = text
             .split('\n')
-            .map(|line| line.chars().collect::<Vec<char>>())
+            .map(|line| line.chars().map(Atom::Char).collect::<Vec<Atom>>())
             .collect();
         if self.lines.is_empty() {
             self.lines.push(Vec::new());
@@ -306,7 +393,7 @@ impl Editor {
 
     fn insert_str_raw(&mut self, text: &str) {
         for ch in text.chars() {
-            self.lines[self.cursor_row].insert(self.cursor_col, ch);
+            self.lines[self.cursor_row].insert(self.cursor_col, Atom::Char(ch));
             self.cursor_col += 1;
         }
         self.preferred_col = None;
@@ -320,7 +407,7 @@ impl Editor {
         self.preferred_col = None;
     }
 
-    fn current_line(&self) -> &[char] {
+    fn current_line(&self) -> &[Atom] {
         &self.lines[self.cursor_row]
     }
 
@@ -331,7 +418,13 @@ impl Editor {
         if self.cursor_col != self.lines[0].len() {
             return None;
         }
-        let text: String = self.lines[0].iter().collect();
+        let mut text = String::with_capacity(self.lines[0].len());
+        for atom in &self.lines[0] {
+            match atom {
+                Atom::Char(ch) => text.push(*ch),
+                Atom::Paste(_) => return None,
+            }
+        }
         let trimmed = text.trim_start();
         let body = trimmed.strip_prefix('/')?;
         // An empty body means "show every command".
@@ -390,18 +483,42 @@ impl Editor {
     fn display_rows(&self, wrap: usize) -> usize {
         self.lines
             .iter()
-            .map(|line| wrap_chars(line, wrap).len())
+            .map(|line| wrap_atoms(line, &self.pastes, wrap).len())
             .sum()
     }
 
     fn build_display(&self, wrap: usize) -> Vec<DisplayLine> {
         let mut display = Vec::new();
         for (row, line) in self.lines.iter().enumerate() {
-            for (start, _end, text) in wrap_chars(line, wrap) {
+            for (start, end) in wrap_atoms(line, &self.pastes, wrap) {
+                let mut runs: Vec<DisplayRun> = Vec::new();
+                for atom in &line[start..end] {
+                    match atom {
+                        Atom::Char(ch) => {
+                            if let Some(last) = runs.last_mut().filter(|run| !run.is_paste) {
+                                last.text.push(*ch);
+                            } else {
+                                runs.push(DisplayRun {
+                                    text: ch.to_string(),
+                                    is_paste: false,
+                                });
+                            }
+                        }
+                        Atom::Paste(id) => {
+                            if let Some(entry) = self.pastes.get(id) {
+                                runs.push(DisplayRun {
+                                    text: entry.label.clone(),
+                                    is_paste: true,
+                                });
+                            }
+                        }
+                    }
+                }
                 display.push(DisplayLine {
-                    text,
+                    runs,
                     logical: row,
                     start,
+                    end,
                 });
             }
         }
@@ -417,19 +534,20 @@ impl Editor {
         }
         let i = index?;
         let line = &display[i];
-        let take = self
-            .cursor_col
-            .saturating_sub(line.start)
-            .min(line.text.chars().count());
-        let prefix: String = line.text.chars().take(take).collect();
-        Some((i, display_width(&prefix)))
+        let atoms = &self.lines[self.cursor_row];
+        let end = self.cursor_col.min(line.end).min(atoms.len());
+        let cell_col: usize = atoms[line.start..end]
+            .iter()
+            .map(|atom| self.atom_width(*atom))
+            .sum();
+        Some((i, cell_col))
     }
 
     // ------------------------------------------------------------- edit actions
 
     fn insert_char(&mut self, ch: char) {
         self.record_undo();
-        self.lines[self.cursor_row].insert(self.cursor_col, ch);
+        self.lines[self.cursor_row].insert(self.cursor_col, Atom::Char(ch));
         self.cursor_col += 1;
         self.preferred_col = None;
     }
@@ -511,10 +629,10 @@ impl Editor {
         }
         let line = &self.lines[self.cursor_row];
         let mut index = self.cursor_col;
-        while index > 0 && line[index - 1].is_whitespace() {
+        while index > 0 && is_atom_whitespace(line[index - 1]) {
             index -= 1;
         }
-        while index > 0 && !line[index - 1].is_whitespace() {
+        while index > 0 && !is_atom_whitespace(line[index - 1]) {
             index -= 1;
         }
         self.cursor_col = index;
@@ -533,10 +651,10 @@ impl Editor {
             return;
         }
         let mut index = self.cursor_col;
-        while index < len && line[index].is_whitespace() {
+        while index < len && is_atom_whitespace(line[index]) {
             index += 1;
         }
-        while index < len && !line[index].is_whitespace() {
+        while index < len && !is_atom_whitespace(line[index]) {
             index += 1;
         }
         self.cursor_col = index;
@@ -548,10 +666,7 @@ impl Editor {
             return;
         }
         self.record_undo();
-        let removed: String = self.lines[self.cursor_row]
-            .drain(..self.cursor_col)
-            .collect();
-        self.kill_ring.push(removed);
+        self.lines[self.cursor_row].drain(..self.cursor_col);
         self.cursor_col = 0;
         self.preferred_col = None;
     }
@@ -562,18 +677,15 @@ impl Editor {
         }
         let line = &self.lines[self.cursor_row];
         let mut index = self.cursor_col;
-        while index > 0 && line[index - 1].is_whitespace() {
+        while index > 0 && is_atom_whitespace(line[index - 1]) {
             index -= 1;
         }
-        while index > 0 && !line[index - 1].is_whitespace() {
+        while index > 0 && !is_atom_whitespace(line[index - 1]) {
             index -= 1;
         }
         let start = index;
         self.record_undo();
-        let removed: String = self.lines[self.cursor_row]
-            .drain(start..self.cursor_col)
-            .collect();
-        self.kill_ring.push(removed);
+        self.lines[self.cursor_row].drain(start..self.cursor_col);
         self.cursor_col = start;
         self.preferred_col = None;
     }
@@ -585,18 +697,15 @@ impl Editor {
             return;
         }
         let mut index = self.cursor_col;
-        while index < len && line[index].is_whitespace() {
+        while index < len && is_atom_whitespace(line[index]) {
             index += 1;
         }
-        while index < len && !line[index].is_whitespace() {
+        while index < len && !is_atom_whitespace(line[index]) {
             index += 1;
         }
         let end = index;
         self.record_undo();
-        let removed: String = self.lines[self.cursor_row]
-            .drain(self.cursor_col..end)
-            .collect();
-        self.kill_ring.push(removed);
+        self.lines[self.cursor_row].drain(self.cursor_col..end);
         self.preferred_col = None;
     }
 
@@ -630,7 +739,7 @@ impl Editor {
             Some(0) => 0,
             Some(i) => i - 1,
             None => {
-                self.history_stash = Some(self.text());
+                self.history_stash = Some((self.lines.clone(), self.cursor_row, self.cursor_col));
                 self.history.len() - 1
             }
         };
@@ -652,8 +761,17 @@ impl Editor {
             self.completion_dismissed = true;
         } else {
             self.history_cursor = None;
-            let stash = self.history_stash.take().unwrap_or_default();
-            self.set_text_untracked(&stash);
+            if let Some((lines, row, col)) = self.history_stash.take() {
+                self.lines = lines;
+                self.cursor_row = row.min(self.lines.len().saturating_sub(1));
+                self.cursor_col = col.min(self.lines[self.cursor_row].len());
+                self.preferred_col = None;
+                self.scroll_row = 0;
+                self.completion_dismissed = false;
+                self.bump();
+            } else {
+                self.set_text_untracked("");
+            }
         }
     }
 
@@ -664,8 +782,31 @@ impl Editor {
         }
         self.push_history(text.clone());
         self.submitted = Some(text);
+        self.pastes.clear();
+        self.next_paste_id = 1;
+        self.undo.clear();
+        self.redo.clear();
+        self.history_stash = None;
         self.set_text_untracked("");
         KeyResult::Handled
+    }
+}
+
+fn is_atom_whitespace(atom: Atom) -> bool {
+    matches!(atom, Atom::Char(ch) if ch.is_whitespace())
+}
+
+fn paste_line_count(normalized: &str) -> usize {
+    let trimmed = normalized.strip_suffix('\n').unwrap_or(normalized);
+    trimmed.matches('\n').count() + 1
+}
+
+fn format_paste_label(number: u64, line_count: usize) -> String {
+    let extra_lines = line_count.saturating_sub(1);
+    match extra_lines {
+        0 => format!("[Pasted text #{number}]"),
+        1 => format!("[Pasted text #{number} +1 line]"),
+        n => format!("[Pasted text #{number} +{n} lines]"),
     }
 }
 
@@ -858,10 +999,11 @@ impl Component for Editor {
                 self.last_scroll as usize + (event.row - self.last_text_area.y) as usize;
             if let Some(line) = self.last_display.get(row_index) {
                 let cells = event.column.saturating_sub(self.last_text_area.x + 2) as usize;
-                let offset = Self::chars_for_cells(&line.text, cells);
                 let logical = line.logical;
                 let start = line.start;
                 let line_len = self.lines[logical].len();
+                let end = line.end.min(line_len);
+                let offset = self.atoms_for_cells(&self.lines[logical][start..end], cells);
                 self.cursor_row = logical;
                 self.cursor_col = (start + offset).min(line_len);
                 self.preferred_col = None;
@@ -1385,11 +1527,130 @@ mod tests {
     }
 
     #[test]
-    fn paste_splits_on_newlines() {
+    fn paste_collapses_multiline_into_claude_badge_and_expands_on_submit() {
         let mut editor = Editor::new();
-        editor.insert_paste("line one\nline two");
-        assert_eq!(editor.text(), "line one\nline two");
-        assert_eq!(editor.lines.len(), 2);
+        let ten_lines = (1..=10)
+            .map(|i| format!("line {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        editor.insert_paste(&ten_lines);
+
+        let area = Rect::new(0, 0, 50, 5);
+        let mut buf = Buffer::empty(area);
+        editor.render(&mut buf, area);
+        let rendered = buffer_text(&buf);
+        assert!(
+            rendered.contains("[Pasted text #1 +9 lines]"),
+            "expected Claude-style badge:\n{rendered}"
+        );
+        assert_eq!(editor.lines.len(), 1);
+        assert_eq!(editor.text(), ten_lines);
+
+        editor.handle_key(key(KeyCode::Enter, KeyModifiers::empty()));
+        assert_eq!(editor.take_submitted().as_deref(), Some(ten_lines.as_str()));
+        assert!(editor.is_empty());
+    }
+
+    #[test]
+    fn paste_badges_handle_singular_trailing_newline_and_long_single_line() {
+        let mut editor = Editor::new();
+        editor.insert_paste("line one\nline two\n");
+        let area = Rect::new(0, 0, 60, 5);
+        let mut buf = Buffer::empty(area);
+        editor.render(&mut buf, area);
+        let rendered = buffer_text(&buf);
+        assert!(
+            rendered.contains("[Pasted text #1 +1 line]"),
+            "expected singular +1 line:\n{rendered}"
+        );
+        assert_eq!(editor.text(), "line one\nline two\n");
+
+        // Short single-line paste stays inline without a badge.
+        let mut inline = Editor::new();
+        inline.insert_paste("short paste");
+        let mut buf = Buffer::empty(area);
+        inline.render(&mut buf, area);
+        let rendered = buffer_text(&buf);
+        assert!(rendered.contains("short paste"), "{rendered}");
+        assert!(!rendered.contains("[Pasted text"), "{rendered}");
+
+        // Long single-line paste collapses without a `+N lines` suffix.
+        let mut long = Editor::new();
+        let payload = "x".repeat(PASTE_COLLAPSE_CHAR_THRESHOLD);
+        long.insert_paste(&payload);
+        let mut buf = Buffer::empty(area);
+        long.render(&mut buf, area);
+        let rendered = buffer_text(&buf);
+        assert!(rendered.contains("[Pasted text #1]"), "{rendered}");
+        assert_eq!(long.text(), payload);
+    }
+
+    #[test]
+    fn paste_badge_edits_atomically_supports_multiple_pastes_and_undo() {
+        let mut editor = Editor::new();
+        type_text(&mut editor, "before ");
+        editor.insert_paste("a1\na2");
+        type_text(&mut editor, " mid ");
+        editor.insert_paste("b1\nb2\nb3");
+        type_text(&mut editor, " after");
+
+        let area = Rect::new(0, 0, 80, 6);
+        let mut buf = Buffer::empty(area);
+        editor.render(&mut buf, area);
+        let rendered = buffer_text(&buf);
+        assert!(rendered.contains("[Pasted text #1 +1 line]"), "{rendered}");
+        assert!(rendered.contains("[Pasted text #2 +2 lines]"), "{rendered}");
+        assert_eq!(editor.text(), "before a1\na2 mid b1\nb2\nb3 after");
+
+        // Move back past " after" and delete the second badge in one Backspace.
+        for _ in 0.." after".len() {
+            editor.handle_key(key(KeyCode::Left, KeyModifiers::empty()));
+        }
+        editor.handle_key(key(KeyCode::Backspace, KeyModifiers::empty()));
+        assert_eq!(editor.text(), "before a1\na2 mid  after");
+
+        // Undo restores the deleted badge with its full original payload.
+        editor.handle_key(key(KeyCode::Char('z'), KeyModifiers::CONTROL));
+        assert_eq!(editor.text(), "before a1\na2 mid b1\nb2\nb3 after");
+
+        // Submitting resets paste numbering back to #1 for the next prompt.
+        editor.handle_key(key(KeyCode::Enter, KeyModifiers::empty()));
+        assert_eq!(
+            editor.take_submitted().as_deref(),
+            Some("before a1\na2 mid b1\nb2\nb3 after")
+        );
+        editor.insert_paste("c1\nc2");
+        let mut buf = Buffer::empty(area);
+        editor.render(&mut buf, area);
+        assert!(buffer_text(&buf).contains("[Pasted text #1 +1 line]"));
+    }
+
+    #[test]
+    fn history_round_trip_preserves_stashed_paste_badge() {
+        let mut editor = Editor::new();
+        editor.push_history("previous prompt");
+        editor.insert_paste("draft1\ndraft2");
+
+        editor.handle_key(key(KeyCode::Up, KeyModifiers::empty()));
+        assert_eq!(editor.text(), "previous prompt");
+        editor.handle_key(key(KeyCode::Down, KeyModifiers::empty()));
+        assert_eq!(editor.text(), "draft1\ndraft2");
+
+        let area = Rect::new(0, 0, 50, 5);
+        let mut buf = Buffer::empty(area);
+        editor.render(&mut buf, area);
+        assert!(buffer_text(&buf).contains("[Pasted text #1 +1 line]"));
+    }
+
+    #[test]
+    fn narrow_terminal_renders_paste_badge_without_panicking() {
+        let mut editor = Editor::new();
+        editor.insert_paste("l1\nl2\nl3");
+        let area = Rect::new(0, 0, 12, 5);
+        let mut buf = Buffer::empty(area);
+        editor.render(&mut buf, area);
+        let rendered = buffer_text(&buf);
+        assert!(rendered.contains("[Pasted"), "{rendered}");
     }
 
     #[test]
@@ -1417,20 +1678,36 @@ mod tests {
 
     #[test]
     fn wraps_long_logical_lines() {
-        let chars: Vec<char> = "one two three four five".chars().collect();
-        let segments = wrap_chars(&chars, 10);
+        let atoms: Vec<Atom> = "one two three four five".chars().map(Atom::Char).collect();
+        let pastes = HashMap::new();
+        let segments = wrap_atoms(&atoms, &pastes, 10);
         assert!(segments.len() >= 3);
-        for (start, end, text) in &segments {
+        for (start, end) in &segments {
             assert!(start <= end);
-            assert!(display_width(text) <= 10);
+            let text: String = atoms[*start..*end]
+                .iter()
+                .map(|atom| match atom {
+                    Atom::Char(ch) => *ch,
+                    Atom::Paste(_) => unreachable!(),
+                })
+                .collect();
+            assert!(display_width(&text) <= 10);
         }
     }
 
     #[test]
     fn wrap_covers_every_character_exactly_once() {
-        let chars: Vec<char> = "alpha beta gamma".chars().collect();
-        let segments = wrap_chars(&chars, 7);
-        let rebuilt: String = segments.iter().map(|(_, _, text)| text.clone()).collect();
+        let atoms: Vec<Atom> = "alpha beta gamma".chars().map(Atom::Char).collect();
+        let pastes = HashMap::new();
+        let segments = wrap_atoms(&atoms, &pastes, 7);
+        let rebuilt: String = segments
+            .iter()
+            .flat_map(|&(start, end)| &atoms[start..end])
+            .map(|atom| match atom {
+                Atom::Char(ch) => *ch,
+                Atom::Paste(_) => unreachable!(),
+            })
+            .collect();
         assert_eq!(rebuilt, "alpha beta gamma");
     }
 }

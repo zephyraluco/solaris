@@ -98,6 +98,7 @@ pub struct Backend {
     pub(super) session_id: Option<String>,
     pub(super) chatgpt: Option<(String, u64)>,
     pub(super) capabilities: crate::ModelCapabilities,
+    repairs: std::sync::Arc<std::sync::Mutex<Vec<crate::policy::Repair>>>,
 }
 
 impl Backend {
@@ -115,7 +116,8 @@ impl Backend {
                     .duration_since(UNIX_EPOCH)
                     .map_or(0, |time| time.as_secs())
         {
-            return Err(BackendError::new(
+            return Err(BackendError::with_kind(
+                crate::BackendErrorKind::AuthExpired,
                 "OpenAI authorization expired — run /connect again",
             ));
         }
@@ -133,7 +135,22 @@ impl Backend {
             session_id: None,
             chatgpt: None,
             capabilities: plan.model.capabilities(),
+            repairs: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
         })
+    }
+
+    pub(crate) fn cached_repairs(&self) -> Vec<crate::policy::Repair> {
+        self.repairs
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    pub(crate) fn remember_repair(&self, repair: crate::policy::Repair) {
+        let mut repairs = self.repairs.lock().unwrap_or_else(|p| p.into_inner());
+        if !repairs.contains(&repair) {
+            repairs.push(repair);
+        }
     }
 
     /// Bind an explicit session identifier for upstream `session_header` routing

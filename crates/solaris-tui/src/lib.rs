@@ -14,6 +14,7 @@ pub mod components;
 pub mod keys;
 pub mod layout;
 pub mod overlay;
+mod paste_burst;
 pub mod selection;
 pub mod terminal;
 pub mod theme;

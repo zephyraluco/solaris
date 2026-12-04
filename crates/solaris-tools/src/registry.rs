@@ -268,30 +268,34 @@ fn matches_any(entries: &[String], name: &str) -> bool {
 
 /// Whether `name` matches `pattern`, where `*` stands for any run of characters.
 fn matches_pattern(pattern: &str, name: &str) -> bool {
-    if !pattern.contains('*') {
-        return pattern == name;
+    let pat = pattern.as_bytes();
+    let text = name.as_bytes();
+    let (mut pi, mut ti) = (0, 0);
+    let mut star_pi: Option<usize> = None;
+    let mut star_ti = 0;
+
+    while ti < text.len() {
+        if pi < pat.len() && pat[pi] == b'*' {
+            star_pi = Some(pi);
+            pi += 1;
+            star_ti = ti;
+        } else if pi < pat.len() && pat[pi] == text[ti] {
+            pi += 1;
+            ti += 1;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            star_ti += 1;
+            ti = star_ti;
+        } else {
+            return false;
+        }
     }
 
-    let mut segments = pattern.split('*');
-    let Some(first) = segments.next() else {
-        return false;
-    };
-    let Some(mut rest) = name.strip_prefix(first) else {
-        return false;
-    };
-
-    for segment in segments {
-        if segment.is_empty() {
-            continue;
-        }
-        match rest.find(segment) {
-            Some(index) => rest = &rest[index + segment.len()..],
-            None => return false,
-        }
+    while pi < pat.len() && pat[pi] == b'*' {
+        pi += 1;
     }
 
-    // A pattern that does not end in `*` has to have consumed the whole name.
-    pattern.ends_with('*') || rest.is_empty()
+    pi == pat.len()
 }
 
 #[cfg(test)]
@@ -489,5 +493,14 @@ mod tests {
             "every built-in tool for this platform is registered"
         );
         assert!(!registry.is_empty());
+    }
+
+    #[test]
+    fn wildcard_patterns_backtrack_across_repeated_substrings() {
+        assert!(matches_pattern("*d", "add"));
+        assert!(matches_pattern("*ab", "abab"));
+        assert!(matches_pattern("mcp__*__get", "mcp__get__get"));
+        assert!(!matches_pattern("*ab", "aba"));
+        assert!(!matches_pattern("mcp__*__get", "mcp__get__set"));
     }
 }

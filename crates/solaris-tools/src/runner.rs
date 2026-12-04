@@ -24,6 +24,8 @@ pub struct CommandOutput {
     pub stderr: String,
     /// Its exit code, or `None` when a signal killed it.
     pub code: Option<i32>,
+    /// Whether stdout hit the capture ceiling and was truncated.
+    pub truncated: bool,
 }
 
 impl CommandOutput {
@@ -108,7 +110,8 @@ async fn run_local(
     tokio::pin!(cancelled);
     let deadline = tokio::time::sleep(std::time::Duration::from_secs(60));
     tokio::pin!(deadline);
-    let mut exceeded = false;
+    let mut stdout_truncated = false;
+    let mut stderr_truncated = false;
     let mut failure = None;
     while out_open || err_open {
         tokio::select! {
@@ -123,7 +126,7 @@ async fn run_local(
                     let keep = n.min(CAP.saturating_sub(out.len()));
                     out.extend_from_slice(&out_block[..keep]);
                     if keep < n {
-                        exceeded = true;
+                        stdout_truncated = true;
                         break;
                     }
                 }
@@ -138,7 +141,7 @@ async fn run_local(
                     let keep = n.min(CAP.saturating_sub(err.len()));
                     err.extend_from_slice(&err_block[..keep]);
                     if keep < n {
-                        exceeded = true;
+                        stderr_truncated = true;
                         break;
                     }
                 }
@@ -153,6 +156,7 @@ async fn run_local(
             }
         }
     }
+    let exceeded = stdout_truncated || stderr_truncated;
     if exceeded || failure.is_some() {
         crate::process::kill_tree(pid).await;
         let _ = child.kill().await;
@@ -176,14 +180,22 @@ async fn run_local(
     if let Some(error) = failure {
         return Err(error);
     }
-    let mut stdout = String::from_utf8_lossy(&out).into_owned();
-    if exceeded {
-        stdout.push_str("\n[search output truncated at the 2 MiB capture limit; narrow the query]");
+    let stdout = String::from_utf8_lossy(&out).into_owned();
+    let mut stderr = String::from_utf8_lossy(&err).into_owned();
+    if stderr_truncated {
+        stderr.push_str("\n[stderr truncated at the 2 MiB capture limit]");
     }
     Ok(CommandOutput {
         stdout,
-        stderr: String::from_utf8_lossy(&err).into_owned(),
-        code: if exceeded { Some(0) } else { status.code() },
+        stderr,
+        // Only treat stdout capture truncation as a normal partial success;
+        // stderr overflow should preserve the real exit status.
+        code: if stdout_truncated && !stderr_truncated {
+            Some(0)
+        } else {
+            status.code()
+        },
+        truncated: stdout_truncated,
     })
 }
 
@@ -258,8 +270,8 @@ pub(crate) mod tests {
             )
             .await
             .expect("bounded capture");
-        assert!(result.stdout.len() < 2 * 1024 * 1024 + 100);
-        assert!(result.stdout.contains("truncated"));
+        assert!(result.stdout.len() <= 2 * 1024 * 1024);
+        assert!(result.truncated);
     }
 
     #[cfg(unix)]
@@ -303,6 +315,7 @@ pub(crate) mod tests {
             stdout: String::new(),
             stderr: "  rg: regex parse error  \n".to_string(),
             code: Some(2),
+            truncated: false,
         };
         assert_eq!(output.failure_message(), "rg: regex parse error");
         assert!(!output.succeeded());

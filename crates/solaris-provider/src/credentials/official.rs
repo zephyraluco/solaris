@@ -146,7 +146,10 @@ async fn saved_credential(
     Ok(Credential::ChatGpt {
         access_token: record.access_token,
         refresh_token,
-        id_token: record.id_token.unwrap_or_else(|| old_id.into()),
+        id_token: record
+            .id_token
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| old_id.into()),
         expires_at,
         account_id,
     })

@@ -110,7 +110,7 @@ impl Tool for LsTool {
         if names.len() > limit {
             notices.push(format!(
                 "{limit} entries limit reached; use limit={} for more",
-                limit * 2
+                limit.saturating_mul(2)
             ));
             names.truncate(limit);
         }

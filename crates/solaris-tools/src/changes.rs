@@ -117,8 +117,6 @@ pub fn commit(
         &serde_json::to_vec(&change)?,
         None,
     )?;
-    // Preserve the intent and before-image even if applying the replacement fails.
-    let kept = entry.keep();
     if ctx.is_cancelled() {
         return Err(io::Error::other("file change cancelled"));
     }
@@ -128,6 +126,9 @@ pub fn commit(
         ));
     }
     crate::filesystem::atomic_replace(&target, after, original_mode, Some(&ctx.cancel))?;
+    // Keep the undo record only after the replacement succeeded so cancelled or
+    // conflicted writes never pollute `changes::list`.
+    let kept = entry.keep();
     Ok(ToolMetadata {
         details: json!({ "change": change, "undo_record": crate::environment::display_path(&kept.join("change.json")) }),
         ..Default::default()
@@ -159,8 +160,9 @@ pub fn list(directory: &Path) -> io::Result<Vec<FileChange>> {
         let entry = entry?;
         if entry.file_type()?.is_dir()
             && let Some(id) = entry.file_name().to_str()
+            && let Ok(change) = load(directory, id)
         {
-            changes.push(load(directory, id)?);
+            changes.push(change);
         }
     }
     changes.sort_by(|a, b| a.id.cmp(&b.id));

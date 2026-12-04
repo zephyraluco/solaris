@@ -1,4 +1,6 @@
 //! Display wrapping, slash-completion list, and frame rendering for [`Editor`].
+use std::collections::HashMap;
+
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::text::{Line, Span};
@@ -7,7 +9,7 @@ use unicode_width::UnicodeWidthChar;
 
 use crate::util::{display_width, truncate_to_width, window_start};
 
-use super::{CONTINUATION, Editor, MAX_TEXT_ROWS, PROMPT};
+use super::{Atom, CONTINUATION, Editor, MAX_TEXT_ROWS, PROMPT, PasteEntry};
 
 impl Editor {
     /// Draw the slash-command completion list above the prompt box.
@@ -88,15 +90,18 @@ impl Editor {
         }
     }
 
-    pub(super) fn chars_for_cells(text: &str, cells: usize) -> usize {
+    pub(super) fn atoms_for_cells(&self, atoms: &[Atom], cells: usize) -> usize {
         let mut used = 0usize;
         let mut count = 0usize;
-        for ch in text.chars() {
-            let ch_width = ch.width().unwrap_or(0);
-            if used + ch_width > cells {
+        for atom in atoms {
+            let width = self.atom_width(*atom);
+            if used + width > cells {
+                if matches!(atom, Atom::Paste(_)) && cells >= used + width / 2 {
+                    count += 1;
+                }
                 break;
             }
-            used += ch_width;
+            used += width;
             count += 1;
         }
         count
@@ -212,9 +217,21 @@ impl Editor {
             // the transcript echoes a sent prompt.
             let marker = if index == 0 { PROMPT } else { CONTINUATION };
             buf.set_string(text_area.x, y, marker, self.styles.prompt);
-            let text =
-                truncate_to_width(&line.text, text_area.width.saturating_sub(2) as usize, "");
-            buf.set_string(text_area.x + 2, y, text, self.styles.text);
+            let max_cells = text_area.width.saturating_sub(2) as usize;
+            let mut col = 0usize;
+            for run in &line.runs {
+                if col >= max_cells {
+                    break;
+                }
+                let shown = truncate_to_width(&run.text, max_cells - col, "");
+                let style = if run.is_paste {
+                    self.styles.pasted
+                } else {
+                    self.styles.text
+                };
+                buf.set_string(text_area.x + 2 + col as u16, y, &shown, style);
+                col += display_width(&shown);
+            }
         }
 
         if self.focused
@@ -235,13 +252,17 @@ impl Editor {
     }
 }
 
-/// Wrap a logical line into `(start, end, text)` segments of at most `width` cells.
-pub(super) fn wrap_chars(chars: &[char], width: usize) -> Vec<(usize, usize, String)> {
+/// Wrap a logical line of atoms into `(start, end)` index ranges of at most `width` cells.
+pub(super) fn wrap_atoms(
+    atoms: &[Atom],
+    pastes: &HashMap<u64, PasteEntry>,
+    width: usize,
+) -> Vec<(usize, usize)> {
     if width == 0 {
-        return vec![(0, chars.len(), chars.iter().collect())];
+        return vec![(0, atoms.len())];
     }
-    if chars.is_empty() {
-        return vec![(0, 0, String::new())];
+    if atoms.is_empty() {
+        return vec![(0, 0)];
     }
 
     let mut segments = Vec::new();
@@ -250,18 +271,29 @@ pub(super) fn wrap_chars(chars: &[char], width: usize) -> Vec<(usize, usize, Str
     let mut line_width = 0usize;
     let mut last_space: Option<usize> = None;
 
-    while index < chars.len() {
-        let ch = chars[index];
-        let ch_width = ch.width().unwrap_or(0);
+    while index < atoms.len() {
+        let atom = atoms[index];
+        let atom_width = match atom {
+            Atom::Char(ch) => ch.width().unwrap_or(0),
+            Atom::Paste(id) => pastes
+                .get(&id)
+                .map_or(0, |entry| display_width(&entry.label)),
+        };
 
-        if line_width + ch_width > width {
-            let break_at = match last_space {
-                Some(space) if space >= start => space + 1,
-                _ => (index + 1).max(start + 1),
+        if line_width + atom_width > width {
+            let break_at = if index == start {
+                // A single atom (such as a paste badge on a narrow terminal)
+                // exceeds `width`; place it on its own row to avoid stalling.
+                start + 1
+            } else {
+                match last_space {
+                    Some(space) if space >= start => space + 1,
+                    _ => index.max(start + 1),
+                }
             }
-            .min(chars.len());
+            .min(atoms.len());
 
-            segments.push((start, break_at, chars[start..break_at].iter().collect()));
+            segments.push((start, break_at));
             start = break_at;
             index = break_at;
             line_width = 0;
@@ -271,15 +303,42 @@ pub(super) fn wrap_chars(chars: &[char], width: usize) -> Vec<(usize, usize, Str
 
         // Record the break opportunity only for characters that fit, so an
         // overflowing space never gets pulled onto the previous line.
-        if ch == ' ' {
+        if matches!(atom, Atom::Char(' ')) {
             last_space = Some(index);
         }
-        line_width += ch_width;
+        line_width += atom_width;
         index += 1;
     }
 
-    if start < chars.len() || segments.is_empty() {
-        segments.push((start, chars.len(), chars[start..].iter().collect()));
+    if start < atoms.len() || segments.is_empty() {
+        segments.push((start, atoms.len()));
     }
     segments
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use super::{Atom, wrap_atoms};
+
+    #[test]
+    fn wrap_atoms_without_spaces_never_exceeds_width_or_drops_characters() {
+        let atoms: Vec<Atom> = "abcdefghij".chars().map(Atom::Char).collect();
+        let pastes = HashMap::new();
+        let segments = wrap_atoms(&atoms, &pastes, 4);
+        let texts: Vec<String> = segments
+            .iter()
+            .map(|&(start, end)| {
+                atoms[start..end]
+                    .iter()
+                    .map(|atom| match atom {
+                        Atom::Char(ch) => *ch,
+                        Atom::Paste(_) => unreachable!(),
+                    })
+                    .collect()
+            })
+            .collect();
+        assert_eq!(texts, vec!["abcd", "efgh", "ij"]);
+    }
 }

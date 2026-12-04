@@ -22,6 +22,12 @@ impl SessionRuntime {
         }
     }
     pub async fn replay_after(&self, sequence: u64) -> Result<Vec<RuntimeEvent>, String> {
+        self.replay_page_after(sequence)
+            .await
+            .map(|(events, _)| events)
+    }
+
+    async fn replay_page_after(&self, sequence: u64) -> Result<(Vec<RuntimeEvent>, u64), String> {
         let waterline = self.snapshot().sequence;
         let events = if let Some(journal) = self.journal() {
             tokio::task::spawn_blocking(move || journal.events_after(sequence))
@@ -45,7 +51,7 @@ impl SessionRuntime {
                 "session event history is unavailable; reload the session projection".into(),
             );
         }
-        Ok(events)
+        Ok((events, waterline))
     }
 }
 impl RuntimeSubscription {
@@ -54,9 +60,15 @@ impl RuntimeSubscription {
             if *self.closed.borrow() {
                 return Err("session runtime stopped".into());
             }
-            if self.replay {
-                self.pending = self.runtime.replay_after(self.cursor).await?.into();
-                self.replay = false;
+            if self.replay && self.pending.is_empty() {
+                let (events, waterline) = self.runtime.replay_page_after(self.cursor).await?;
+                let reached_waterline = events.is_empty()
+                    || events
+                        .last()
+                        .and_then(|event| event.sequence)
+                        .is_none_or(|sequence| sequence >= waterline);
+                self.pending = events.into();
+                self.replay = !reached_waterline;
             }
             let event = if let Some(event) = self.pending.pop_front() {
                 event
@@ -65,6 +77,7 @@ impl RuntimeSubscription {
                 {
                     Ok(event) => event,
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                        self.pending.clear();
                         self.replay = true;
                         continue;
                     }
@@ -76,6 +89,7 @@ impl RuntimeSubscription {
                     continue;
                 }
                 if sequence != self.cursor + 1 {
+                    self.pending.clear();
                     self.replay = true;
                     continue;
                 }

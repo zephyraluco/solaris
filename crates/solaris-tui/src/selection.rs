@@ -20,7 +20,7 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use unicode_segmentation::UnicodeSegmentation;
-use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+use unicode_width::UnicodeWidthStr;
 
 use crate::document::{TextAnchor, TextDocument};
 use crate::util::rect_contains;
@@ -593,11 +593,13 @@ impl Selection {
     fn glyph_span(&self, row: u16, col: u16) -> Option<(u16, u16)> {
         let text = self.row(row)?;
         let mut start = self.area.x;
-        for ch in text.chars() {
-            let cells = ch.width().unwrap_or(0) as u16;
-            let width = cells.max(1);
-            if col >= start && col < start.saturating_add(width) {
-                return Some((start, width));
+        for grapheme in text.graphemes(true) {
+            let cells = UnicodeWidthStr::width(grapheme) as u16;
+            if cells == 0 {
+                continue;
+            }
+            if col >= start && col < start.saturating_add(cells) {
+                return Some((start, cells));
             }
             start = start.saturating_add(cells);
         }
@@ -616,10 +618,13 @@ impl Selection {
 
         let mut out = String::new();
         let mut col = self.area.x;
-        for ch in text.chars() {
-            let width = ch.width().unwrap_or(0) as u16;
+        for grapheme in text.graphemes(true) {
+            let width = UnicodeWidthStr::width(grapheme) as u16;
+            if width == 0 {
+                continue;
+            }
             if col >= from && col.saturating_add(width) <= to.saturating_add(1) {
-                out.push(ch);
+                out.push_str(grapheme);
             }
             col = col.saturating_add(width);
         }

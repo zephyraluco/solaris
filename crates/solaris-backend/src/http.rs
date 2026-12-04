@@ -61,6 +61,30 @@ pub fn backoff(attempt: usize, server_delay: Option<Duration>) -> Duration {
     asked.clamp(scheduled, MAX_RETRY_AFTER)
 }
 
+/// Same schedule as [`backoff`], plus up to 20% pseudo-random jitter when no
+/// explicit server `Retry-After` dominates, preventing concurrent subagents
+/// from synchronizing retry storms.
+pub(crate) fn backoff_with_jitter(attempt: usize, server_delay: Option<Duration>) -> Duration {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    static JITTER_SEQ: AtomicU64 = AtomicU64::new(0);
+    let base = backoff(attempt, server_delay);
+    if base >= MAX_RETRY_AFTER {
+        return base;
+    }
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.subsec_nanos() as u64);
+    let seq = JITTER_SEQ.fetch_add(1, Ordering::Relaxed);
+    let mix = nanos
+        .wrapping_mul(6364136223846793005)
+        .wrapping_add(seq.wrapping_mul(1442695040888963407));
+    let percent = mix % 21; // 0..=20%
+    let extra_ms = (base.as_millis() as u64).saturating_mul(percent) / 100;
+    (base + Duration::from_millis(extra_ms)).min(MAX_RETRY_AFTER)
+}
+
 /// A message the user can act on, preferring the provider's own wording.
 pub fn describe(status: StatusCode, body: &str, provider: &str, env_keys: &[&str]) -> String {
     let hint = if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
@@ -104,14 +128,34 @@ pub fn provider_message(body: &str) -> Option<String> {
     Some(ellipsise(message))
 }
 
-/// Trim `text` to something that fits one status line.
+/// Trim `text` to something that fits one status line without collecting the
+/// entire body into memory when the provider returns a huge payload.
 fn ellipsise(text: &str) -> String {
-    let single_line = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    if single_line.chars().count() <= MAX_DETAIL {
-        return single_line;
+    let mut out = String::new();
+    let mut count = 0usize;
+    let mut pending_space = false;
+
+    for ch in text.chars() {
+        if ch.is_whitespace() {
+            if count > 0 {
+                pending_space = true;
+            }
+            continue;
+        }
+        let needed = usize::from(pending_space) + 1;
+        if count + needed > MAX_DETAIL {
+            let trimmed: String = out.chars().take(MAX_DETAIL - 1).collect();
+            return format!("{trimmed}…");
+        }
+        if pending_space {
+            out.push(' ');
+            count += 1;
+            pending_space = false;
+        }
+        out.push(ch);
+        count += 1;
     }
-    let head: String = single_line.chars().take(MAX_DETAIL - 1).collect();
-    format!("{head}…")
+    out
 }
 
 #[cfg(test)]

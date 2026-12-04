@@ -9,6 +9,33 @@ use solaris_tui::Tui;
 
 use super::Startup;
 
+struct TerminalGuard {
+    active: bool,
+}
+
+impl TerminalGuard {
+    fn new() -> Self {
+        Self { active: true }
+    }
+
+    fn restore(&mut self) -> std::io::Result<()> {
+        if self.active {
+            self.active = false;
+            solaris_tui::restore_terminal()?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for TerminalGuard {
+    fn drop(&mut self) {
+        if self.active {
+            self.active = false;
+            let _ = solaris_tui::restore_terminal();
+        }
+    }
+}
+
 pub(super) fn run(
     startup: Startup,
     overrides: ConnectionOverrides,
@@ -36,6 +63,7 @@ pub(super) fn run(
     } = startup;
     solaris_tui::install_panic_hook();
     let mut terminal = solaris_tui::setup_terminal()?;
+    let mut guard = TerminalGuard::new();
 
     let mut tui = Tui::new();
     let factory: BackendFactory = Arc::new(solaris_provider::session_backend_factory(
@@ -81,9 +109,11 @@ pub(super) fn run(
 
     let outcome = tui.run(&mut terminal);
 
-    // Always restore, even when the loop failed.
-    solaris_tui::restore_terminal()?;
+    // Always restore, even when the loop failed, while preserving the primary
+    // TUI failure if both return an error.
+    let restore = guard.restore();
     outcome?;
+    restore?;
 
     Ok(())
 }

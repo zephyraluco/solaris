@@ -4,7 +4,7 @@ use agent_client_protocol::v1::schema::*;
 use agent_client_protocol::{Error, v1::ConnectionTo};
 use futures::StreamExt;
 use solaris::application::{
-    execution::with_approval,
+    execution::{requires_approval, with_approval},
     history::{ConnectionOverrides, find_session},
     session::{SessionTarget, build_agent, child_backend, open_journal},
 };
@@ -50,6 +50,7 @@ pub(super) struct Session {
     _mcp: solaris_mcp::McpManager,
     pub(super) runtime: SessionRuntime,
     config: Mutex<Config>,
+    ask_mode: Arc<std::sync::atomic::AtomicBool>,
     pub(super) operation: Arc<Mutex<()>>,
     pub(super) forms: bool,
 }
@@ -133,6 +134,20 @@ impl Server {
         if !cwd.is_dir() {
             return Err(invalid("cwd must be a directory"));
         }
+        if let Some(id) = resume
+            && let Some(existing) = self.sessions.lock().await.get(id.0.as_ref()).cloned()
+        {
+            let history = existing
+                .runtime
+                .journal()
+                .map(|journal| journal.history())
+                .transpose()
+                .map_err(failure)?
+                .map_or_else(Vec::new, |(records, _)| records);
+            replay(connection, id, history)?;
+            let options = existing.config.lock().await.options();
+            return Ok((id.clone(), options));
+        }
 
         let settings = &self.settings;
         let mcp_config = input::merge_mcp(settings.mcp.clone(), mcp_servers)?;
@@ -201,10 +216,14 @@ impl Server {
         let (approval_tx, approval_rx) = mpsc::unbounded_channel();
         let mut options =
             AgentOptions::in_directory(cwd).with_selection(settings.selection.clone());
-        if settings.confirm_tools {
-            options.approver = Arc::new(ChannelApprover::new(approval_tx));
-        }
+        // Always wire `ChannelApprover` so switching to `Mode::Ask` or having
+        // explicit `Ask` permission rules never falls back to silent `AlwaysApprove`.
+        options.approver = Arc::new(ChannelApprover::new(approval_tx));
         options.execution = with_approval(settings.execution.clone(), settings.confirm_tools);
+        let always_ask = requires_approval(&options.execution, settings.confirm_tools);
+        let ask_mode = Arc::new(std::sync::atomic::AtomicBool::new(
+            settings.mode == Mode::Ask,
+        ));
         options.questions = Some(Default::default());
         let child_backend = factory.clone();
         let config = Config {
@@ -228,12 +247,15 @@ impl Server {
         let approval_connection = connection.clone();
         let approval_session = runtime.clone();
         let approval_id = id.clone();
+        let approval_ask_mode = Arc::clone(&ask_mode);
         connection.spawn(async move {
             approve_calls(
                 approval_connection,
                 approval_id,
                 approval_session,
                 approval_rx,
+                always_ask,
+                approval_ask_mode,
             )
             .await;
             Ok(())
@@ -244,6 +266,7 @@ impl Server {
                 _mcp: mcp,
                 runtime,
                 config: Mutex::new(config),
+                ask_mode,
                 operation: Arc::default(),
                 forms: self.forms.load(std::sync::atomic::Ordering::Relaxed),
             }),
@@ -257,6 +280,8 @@ async fn approve_calls(
     id: SessionId,
     runtime: SessionRuntime,
     mut requests: mpsc::UnboundedReceiver<ApprovalRequest>,
+    always_ask: bool,
+    ask_mode: Arc<std::sync::atomic::AtomicBool>,
 ) {
     loop {
         let request = tokio::select! {
@@ -267,6 +292,10 @@ async fn approve_calls(
             return;
         };
         if reply.is_closed() {
+            continue;
+        }
+        if !always_ask && !ask_mode.load(std::sync::atomic::Ordering::Relaxed) {
+            let _ = reply.send(Approval::Approved);
             continue;
         }
         let request = RequestPermissionRequest::new(
@@ -516,13 +545,11 @@ pub(super) async fn configure(
     };
     match request.config_id.0.as_ref() {
         "mode" => {
-            config.mode = match value.0.as_ref() {
-                "default" | "build" => Mode::Default,
-                "plan" => Mode::Plan,
-                "auto" => Mode::Auto,
-                "ask" => Mode::Ask,
-                _ => return Err(invalid("unknown mode")),
-            }
+            config.mode = Mode::parse(value.0.as_ref()).ok_or_else(|| invalid("unknown mode"))?;
+            session.ask_mode.store(
+                config.mode == Mode::Ask,
+                std::sync::atomic::Ordering::Relaxed,
+            );
         }
         "model" if config.models.iter().any(|(id, _)| id == value.0.as_ref()) => {
             if session.runtime.snapshot().task_id.is_some() {

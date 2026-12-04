@@ -79,7 +79,7 @@ struct Entry {
 struct Inner {
     entries: Mutex<HashMap<String, Entry>>,
     changed: watch::Sender<u64>,
-    progress: tokio::sync::broadcast::Sender<(String, AgentEvent)>,
+    progress: Mutex<HashMap<String, tokio::sync::broadcast::Sender<AgentEvent>>>,
     slots: Arc<tokio::sync::Semaphore>,
     inputs: Mutex<Vec<InputEntry>>,
 }
@@ -96,7 +96,7 @@ impl Jobs {
             entries: Mutex::new(HashMap::new()),
             inputs: Mutex::new(Vec::new()),
             changed: watch::channel(0).0,
-            progress: tokio::sync::broadcast::channel(1024).0,
+            progress: Mutex::new(HashMap::new()),
             slots: Arc::new(tokio::sync::Semaphore::new(max_parallel.max(1))),
         }))
     }
@@ -160,8 +160,25 @@ impl Jobs {
     pub(crate) fn subscribe(&self) -> watch::Receiver<u64> {
         self.0.changed.subscribe()
     }
-    pub(crate) fn progress(&self) -> tokio::sync::broadcast::Receiver<(String, AgentEvent)> {
-        self.0.progress.subscribe()
+    pub(crate) fn progress_for(&self, owner: &str) -> tokio::sync::broadcast::Receiver<AgentEvent> {
+        let mut channels = self.0.progress.lock().unwrap_or_else(|p| p.into_inner());
+        channels.retain(|key, tx| key == owner || tx.receiver_count() > 0);
+        channels
+            .entry(owner.to_owned())
+            .or_insert_with(|| tokio::sync::broadcast::channel(1024).0)
+            .subscribe()
+    }
+    fn emit_progress(&self, owner: &str, event: AgentEvent) {
+        let sender = self
+            .0
+            .progress
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(owner)
+            .cloned();
+        if let Some(tx) = sender {
+            let _ = tx.send(event);
+        }
     }
     // Limit active effects, never sessions waiting for their descendants.
     pub(crate) async fn execution_slot(
@@ -194,26 +211,41 @@ impl Jobs {
             .collect()
     }
     pub(crate) fn acknowledge(&self, id: &str) -> Result<(), StoreError> {
+        let journal = self
+            .0
+            .entries
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(id)
+            .and_then(|entry| entry.journal.clone());
+        if let Some(journal) = journal {
+            journal.store().acknowledge_job(id)?;
+        }
         let mut entries = self.0.entries.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(entry) = entries.get_mut(id) {
-            if let Some(journal) = &entry.journal {
-                journal.store().acknowledge_job(id)?;
-            }
             entry.delivered = true;
         }
+        prune_delivered_entries(&mut entries);
         Ok(())
     }
     pub(crate) fn restore(&self, journal: &Arc<SessionJournal>) -> Result<(), StoreError> {
-        let mut entries = self.0.entries.lock().unwrap_or_else(|p| p.into_inner());
-        for (mut info, delivered) in journal.store().load_jobs(journal.id())? {
-            if entries.contains_key(&info.id) {
-                continue;
-            }
+        let loaded_jobs = journal.store().load_jobs(journal.id())?;
+        let mut prepared = Vec::with_capacity(loaded_jobs.len());
+        for (mut info, delivered) in loaded_jobs {
             if info.status == JobStatus::Running {
                 info.status = JobStatus::Interrupted;
                 info.stop_reason = Some(StopReason::Shutdown);
                 info.finished_at = Some(now());
                 journal.store().save_job(&info, info.background)?;
+            }
+            prepared.push((info, delivered));
+        }
+        let loaded_inputs = journal.store().load_inputs(journal.id())?;
+
+        let mut entries = self.0.entries.lock().unwrap_or_else(|p| p.into_inner());
+        for (info, delivered) in prepared {
+            if entries.contains_key(&info.id) {
+                continue;
             }
             entries.insert(
                 info.id.clone(),
@@ -230,8 +262,9 @@ impl Jobs {
             );
         }
         drop(entries);
+
         let mut inputs = self.0.inputs.lock().unwrap_or_else(|p| p.into_inner());
-        for input in journal.store().load_inputs(journal.id())? {
+        for input in loaded_inputs {
             if !inputs.iter().any(|entry| entry.input.id == input.id) {
                 inputs.push(InputEntry {
                     input,
@@ -284,12 +317,14 @@ impl Jobs {
             text: text.into(),
             follow_up,
         };
-        let mut inputs = self.0.inputs.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(journal) = &journal {
             journal.store().save_input(&input)?;
         }
-        inputs.push(InputEntry { input, journal });
-        drop(inputs);
+        self.0
+            .inputs
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push(InputEntry { input, journal });
         self.notify();
         Ok(())
     }
@@ -306,11 +341,19 @@ impl Jobs {
             .collect()
     }
     pub(crate) fn acknowledge_input(&self, id: &str) -> Result<(), StoreError> {
+        let journal = self
+            .0
+            .inputs
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .find(|entry| entry.input.id == id)
+            .and_then(|entry| entry.journal.clone());
+        if let Some(journal) = journal {
+            journal.store().acknowledge_input(id)?;
+        }
         let mut inputs = self.0.inputs.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(at) = inputs.iter().position(|entry| entry.input.id == id) {
-            if let Some(journal) = &inputs[at].journal {
-                journal.store().acknowledge_input(id)?;
-            }
             inputs.remove(at);
         }
         Ok(())
@@ -319,16 +362,29 @@ impl Jobs {
         let runtime = self
             .child_runtime(id)
             .unwrap_or_else(|| crate::SessionRuntime::for_job(child.clone()));
-        let mut entries = self.0.entries.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(entry) = entries.get_mut(id) {
-            entry.child = Some(child.clone());
-            entry.child_runtime = Some(runtime);
-            let mut info = entry.state.borrow().clone();
-            info.target_session_id = Some(child.session_id());
-            if let Some(journal) = &entry.journal {
+        let update = {
+            let mut entries = self.0.entries.lock().unwrap_or_else(|p| p.into_inner());
+            entries.get_mut(id).map(|entry| {
+                entry.child = Some(child.clone());
+                entry.child_runtime = Some(runtime);
+                let mut info = entry.state.borrow().clone();
+                info.target_session_id = Some(child.session_id());
+                (entry.journal.clone(), info)
+            })
+        };
+        if let Some((journal, info)) = update {
+            if let Some(journal) = journal {
                 journal.store().save_job(&info, false)?;
             }
-            entry.state.send_replace(info);
+            if let Some(entry) = self
+                .0
+                .entries
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get_mut(id)
+            {
+                entry.state.send_replace(info);
+            }
         }
         Ok(())
     }
@@ -420,12 +476,12 @@ impl Jobs {
                     tokio::select! {
                         biased;
                         event=rx.recv()=>{if let Some(event)=event {
-                            if background { let _=jobs.0.progress.send((owner.clone(),event)); }
+                            if background { jobs.emit_progress(&owner, event); }
                             else { let _=tx.send(event); }
                         }},
                         result=&mut future=> {
                             while let Ok(event)=rx.try_recv() {
-                                if background { let _=jobs.0.progress.send((owner.clone(),event)); }
+                                if background { jobs.emit_progress(&owner, event); }
                                 else { let _=tx.send(event); }
                             }
                             break result.unwrap_or_else(|_|ToolOutput::error("subagent execution panicked").into());
@@ -459,14 +515,18 @@ impl Jobs {
         Ok(id)
     }
     fn finish(&self, id: &str, result: JobResult, cancelled: bool) -> bool {
-        let mut entries = self.0.entries.lock().unwrap_or_else(|p| p.into_inner());
-        let Some(entry) = entries.get_mut(id) else {
-            return true;
+        let prepared = {
+            let entries = self.0.entries.lock().unwrap_or_else(|p| p.into_inner());
+            let Some(entry) = entries.get(id) else {
+                return true;
+            };
+            let info = entry.state.borrow().clone();
+            if info.status != JobStatus::Running {
+                return true;
+            }
+            (info, entry.journal.clone())
         };
-        let mut info = entry.state.borrow().clone();
-        if info.status != JobStatus::Running {
-            return true;
-        }
+        let (mut info, journal) = prepared;
         if !cancelled
             && !result.is_error
             && let Some(session) = &info.target_session_id
@@ -495,7 +555,7 @@ impl Jobs {
         });
         info.finished_at = Some(now());
         info.result = Some(result);
-        if let Some(journal) = &entry.journal
+        if let Some(journal) = journal
             && let Err(error) = journal.store().save_job(&info, info.background)
         {
             info.status = JobStatus::Failed;
@@ -505,37 +565,69 @@ impl Jobs {
                 result.output = format!("cannot persist job completion: {error}");
             }
         }
-        entry.child = None;
-        entry.child_runtime = None;
-        entry.abort = None;
-        entry.state.send_replace(info);
-        drop(entries);
+        {
+            let mut entries = self.0.entries.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(entry) = entries.get_mut(id) {
+                entry.child = None;
+                entry.child_runtime = None;
+                entry.abort = None;
+                entry.state.send_replace(info);
+            }
+        }
         self.notify();
         true
     }
     /// Stop owned executions on application shutdown; never replay their tools on recovery.
     pub fn shutdown(&self) {
-        let mut entries = self.0.entries.lock().unwrap_or_else(|p| p.into_inner());
-        for entry in entries.values_mut() {
-            let mut info = entry.state.borrow().clone();
-            if info.status != JobStatus::Running {
-                continue;
-            }
-            entry.cancel.cancel();
-            info.status = JobStatus::Interrupted;
-            info.stop_reason = Some(StopReason::Shutdown);
-            info.finished_at = Some(now());
-            if let Some(journal) = &entry.journal {
-                let _ = journal.store().save_job(&info, info.background);
-            }
-            entry.state.send_replace(info);
-            entry.child = None;
-            entry.child_runtime = None;
-            if let Some(abort) = entry.abort.take() {
-                abort.abort();
+        let mut to_persist = Vec::new();
+        {
+            let mut entries = self.0.entries.lock().unwrap_or_else(|p| p.into_inner());
+            for entry in entries.values_mut() {
+                let mut info = entry.state.borrow().clone();
+                if info.status != JobStatus::Running {
+                    continue;
+                }
+                entry.cancel.cancel();
+                info.status = JobStatus::Interrupted;
+                info.stop_reason = Some(StopReason::Shutdown);
+                info.finished_at = Some(now());
+                if let Some(journal) = &entry.journal {
+                    to_persist.push((Arc::clone(journal), info.clone()));
+                }
+                entry.state.send_replace(info);
+                entry.child = None;
+                entry.child_runtime = None;
+                if let Some(abort) = entry.abort.take() {
+                    abort.abort();
+                }
             }
         }
-        drop(entries);
+        for (journal, info) in to_persist {
+            let _ = journal.store().save_job(&info, info.background);
+        }
         self.notify();
+    }
+}
+
+const MAX_DELIVERED_JOBS: usize = 128;
+
+fn prune_delivered_entries(entries: &mut HashMap<String, Entry>) {
+    let mut delivered: Vec<(u64, String)> = entries
+        .iter()
+        .filter(|(_, entry)| {
+            entry.delivered && entry.state.borrow().status != JobStatus::Running
+        })
+        .map(|(id, entry)| {
+            let info = entry.state.borrow();
+            (info.finished_at.unwrap_or(info.started_at), id.clone())
+        })
+        .collect();
+    if delivered.len() <= MAX_DELIVERED_JOBS {
+        return;
+    }
+    delivered.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    let excess = delivered.len() - MAX_DELIVERED_JOBS;
+    for (_, id) in delivered.into_iter().take(excess) {
+        entries.remove(&id);
     }
 }

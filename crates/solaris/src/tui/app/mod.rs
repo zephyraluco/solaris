@@ -244,8 +244,6 @@ pub struct App {
     dialog_tx: UnboundedSender<DialogMessage>,
     dialog_rx: UnboundedReceiver<DialogMessage>,
     spinner_frame: u16,
-    /// Credentials collected by `/connect`.
-    /// Where credentials are saved after a change.
     /// The companion shown in the welcome box and by `/buddy`.
     pub(crate) buddy: Companion,
     /// Where the companion's name is saved once it has one.
@@ -265,16 +263,10 @@ pub struct App {
     buddy_started: Instant,
     /// Which quit key was pressed first, and when — the two-press quit.
     quit_press: Option<(char, Instant)>,
-    /// Models the active provider reported, once it has reported any. Empty
-    /// until then, which is what makes the catalogue the fallback rather than
-    /// the only answer.
-    /// Answer from the background model-discovery task, while one is in flight.
     /// Answer from a `/compact` that is in flight.
     compact_rx: Option<UnboundedReceiver<Option<usize>>>,
-    /// Whether asking the provider for its models is allowed at all.
     /// Which tools a turn declares, on top of what the mode offers by default.
     tools: ToolSelection,
-    /// The skills this session may draw on, found before the app was built.
     /// Every built-in tool this platform has.
     ///
     /// Built once, so `edit` and `write` keep serialising against the same
@@ -286,7 +278,6 @@ pub struct App {
     /// The approver every rebuilt loop is wired with.
     approver: Arc<dyn Approver>,
     execution: solaris_agent::ExecutionSettings,
-    /// Stops the turn in flight, tools included.
     /// Calls waiting for the user's answer; `None` when the session approves
     /// everything without asking.
     approval_rx: Option<UnboundedReceiver<ApprovalRequest>>,
@@ -509,12 +500,40 @@ fn describe_call(call: &ToolCall) -> String {
     truncate_to_width(&call.input.to_string(), 400, "…")
 }
 
-/// Write `json` to `path`, creating the directory when needed.
+/// Atomically write `json` to `path`, creating the directory when needed.
 fn write_json(path: &Path, json: &str) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static WRITE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    let parent = path
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+
+    let seq = WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let mut temp_name = path
+        .file_name()
+        .map(std::ffi::OsStr::to_os_string)
+        .unwrap_or_else(|| std::ffi::OsString::from("data"));
+    temp_name.push(format!(".tmp.{}.{seq}", std::process::id()));
+    let temp_path = parent.join(temp_name);
+
+    let result = (|| -> std::io::Result<()> {
+        let mut file = std::fs::File::create(&temp_path)?;
+        file.write_all(json.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&temp_path, path)?;
+        Ok(())
+    })();
+
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temp_path);
     }
-    std::fs::write(path, json).map_err(|error| error.to_string())
+    result.map_err(|error| error.to_string())
 }
 
 /// One-line description shown after the ` · ` separator in the theme picker.
@@ -541,6 +560,7 @@ pub fn editor_styles(theme: &Theme) -> EditorStyles {
             .fg(theme.accent)
             .add_modifier(Modifier::BOLD),
         cursor: Style::default().add_modifier(Modifier::REVERSED),
+        pasted: Style::default().fg(theme.heading),
     }
 }
 

@@ -57,16 +57,30 @@ impl Protocol {
     }
 }
 
+static BUILTIN_CATALOG: std::sync::LazyLock<Arc<Catalog>> =
+    std::sync::LazyLock::new(|| Arc::new(Catalog::builtin().clone()));
+static BUILTIN_VENDORS: std::sync::LazyLock<Arc<std::collections::HashSet<String>>> =
+    std::sync::LazyLock::new(|| {
+        Arc::new(
+            BUILTIN_CATALOG
+                .iter()
+                .map(|spec| spec.provider.vendor().to_owned())
+                .collect(),
+        )
+    });
+
 #[derive(Debug, Clone)]
 pub struct ProviderConfig {
     catalog: Arc<Catalog>,
+    vendors: Arc<std::collections::HashSet<String>>,
     selections: Arc<BTreeMap<String, ModelSelection>>,
     endpoints: Arc<BTreeMap<String, ProviderEndpoint>>,
 }
 impl Default for ProviderConfig {
     fn default() -> Self {
         Self {
-            catalog: Arc::new(Catalog::builtin().clone()),
+            catalog: Arc::clone(&BUILTIN_CATALOG),
+            vendors: Arc::clone(&BUILTIN_VENDORS),
             selections: Arc::new(BTreeMap::new()),
             endpoints: Arc::new(BTreeMap::new()),
         }
@@ -141,12 +155,28 @@ impl ProviderConfig {
                 return Err("provider base_url must be an HTTP(S) URL without credentials, query or fragment".into());
             }
         }
-        let overrides = serde_json::to_string(&config.overrides).map_err(|e| e.to_string())?;
-        let base = Catalog::builtin();
-        let patch = Catalog::from_overrides(&overrides, base).map_err(|e| e.to_string())?;
-        let catalog = base.with_overrides(&patch);
+        let is_empty_overrides = config
+            .overrides
+            .as_object()
+            .is_some_and(serde_json::Map::is_empty);
+        let (catalog, vendors) = if is_empty_overrides {
+            (Arc::clone(&BUILTIN_CATALOG), Arc::clone(&BUILTIN_VENDORS))
+        } else {
+            let overrides = serde_json::to_string(&config.overrides).map_err(|e| e.to_string())?;
+            let base = Catalog::builtin();
+            let patch = Catalog::from_overrides(&overrides, base).map_err(|e| e.to_string())?;
+            let catalog = Arc::new(base.with_overrides(&patch));
+            let vendors = Arc::new(
+                catalog
+                    .iter()
+                    .map(|spec| spec.provider.vendor().to_owned())
+                    .collect(),
+            );
+            (catalog, vendors)
+        };
         let result = Self {
-            catalog: Arc::new(catalog),
+            catalog,
+            vendors,
             selections: Arc::new(config.models),
             endpoints: Arc::new(config.providers),
         };
@@ -181,21 +211,19 @@ impl ProviderConfig {
         };
         let catalog = &self.catalog;
         let explicit = selection.and_then(|s| s.metadata.as_deref());
-        let direct = format!("{vendor}/{request_id}");
         // Missing models are ordinary for local servers. `resolve` builds typo
         // suggestions across the whole catalog; the hot path needs only lookup.
-        let lookup = |reference: &str| {
-            let (vendor, id) = reference.split_once('/')?;
-            catalog.get(ProviderId::catalog(vendor)?, id)
+        let lookup_pair = |vendor: &str, id: &str| catalog.get(ProviderId::catalog(vendor)?, id);
+        let mut found = match explicit {
+            Some(reference) => reference
+                .split_once('/')
+                .and_then(|(v, id)| lookup_pair(v, id)),
+            None => lookup_pair(vendor, request_id),
         };
-        let mut found = lookup(explicit.unwrap_or(&direct));
-        if found.is_none()
-            && explicit.is_none()
-            && !catalog.iter().any(|s| s.provider.vendor() == vendor)
-        {
+        if found.is_none() && explicit.is_none() && !self.vendors.contains(vendor) {
             let mut matches = MANUFACTURERS
                 .iter()
-                .filter_map(|vendor| lookup(&format!("{vendor}/{request_id}")));
+                .filter_map(|manufacturer| lookup_pair(manufacturer, request_id));
             let first = matches.next();
             if matches.next().is_none() {
                 found = first;

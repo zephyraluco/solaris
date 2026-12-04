@@ -10,6 +10,7 @@ use async_trait::async_trait;
 use solaris_backend::{BackendError, ModelCapabilities, ModelConnector};
 use tokio::sync::Mutex;
 
+use super::store::AuthFileLock;
 use crate::{AuthStore, BackendChoice, BackendOptions, Credential, choose_backend, oauth};
 
 type Factory = Arc<dyn Fn(&AuthStore, &str) -> BackendChoice + Send + Sync>;
@@ -41,7 +42,7 @@ pub fn session_backend_factory(
         let mut current = cache.lock().unwrap_or_else(|p| p.into_inner());
         if current
             .as_ref()
-            .is_none_or(|(snapshot, _)| snapshot != auth)
+            .is_none_or(|(snapshot, _)| !snapshot.same_credentials_and_provider(auth))
         {
             *current = Some((
                 auth.clone(),
@@ -129,41 +130,95 @@ impl Credentials {
     async fn backend(&self, model: &str) -> Result<BackendChoice, BackendError> {
         // Serialize refresh only; release this guard before model/network work.
         let mut state = self.current.lock().await;
-        if let Some(credential) = state
+        let needs_refresh = state
             .auth
             .credential("openai")
-            .filter(|c| oauth::needs_refresh(c))
-            .cloned()
-        {
-            if self.path.is_none() {
-                return Err(BackendError::new(
-                    "cannot refresh OpenAI credentials without an auth file",
-                ));
-            }
-            let credential = (self.refresh)(credential)
+            .is_some_and(oauth::needs_refresh);
+        let mut file_lock: Option<AuthFileLock> = None;
+
+        if needs_refresh {
+            let path = self.path.clone().ok_or_else(|| {
+                BackendError::new("cannot refresh OpenAI credentials without an auth file")
+            })?;
+            // Hold a cross-process file lock across the re-check, token refresh
+            // and persistence so sibling processes do not race on a single-use
+            // rotating refresh token.
+            let lock_path = path.clone();
+            let lock = tokio::task::spawn_blocking(move || AuthFileLock::acquire(&lock_path))
                 .await
-                .map_err(BackendError::new)?;
-            state.auth.store("openai", credential);
-            state.dirty = true;
-            state.backends.clear();
+                .map_err(|error| BackendError::new(error.to_string()))?
+                .map_err(|error| BackendError::new(error.to_string()))?;
+
+            let mut adopted_from_disk = false;
+            if !state.dirty {
+                let read_path = path.clone();
+                let (loaded, lock) = tokio::task::spawn_blocking(move || {
+                    let result = AuthStore::load_locked(&read_path, &lock);
+                    (result, lock)
+                })
+                .await
+                .map_err(|error| BackendError::new(error.to_string()))?;
+                file_lock = Some(lock);
+                if let Ok(Some(latest)) = loaded
+                    && latest.credential("openai") != state.base.credential("openai")
+                    && let Some(disk_cred) = latest.credential("openai")
+                    && matches!(disk_cred, Credential::ChatGpt { .. })
+                    && !oauth::needs_refresh(disk_cred)
+                {
+                    state.base = latest.clone();
+                    state.auth = latest;
+                    state.backends.clear();
+                    adopted_from_disk = true;
+                }
+            } else {
+                file_lock = Some(lock);
+            }
+
+            if !adopted_from_disk
+                && let Some(credential) = state
+                    .auth
+                    .credential("openai")
+                    .filter(|c| oauth::needs_refresh(c))
+                    .cloned()
+            {
+                let credential = (self.refresh)(credential)
+                    .await
+                    .map_err(BackendError::new)?;
+                state.auth.store("openai", credential);
+                state.dirty = true;
+                state.backends.clear();
+            }
         }
         if state.dirty {
             let path = self
                 .path
                 .clone()
                 .ok_or_else(|| BackendError::new("cannot save refreshed OpenAI credentials"))?;
+            let lock = match file_lock.take() {
+                Some(lock) => lock,
+                None => {
+                    let lock_path = path.clone();
+                    tokio::task::spawn_blocking(move || AuthFileLock::acquire(&lock_path))
+                        .await
+                        .map_err(|error| BackendError::new(error.to_string()))?
+                        .map_err(|error| BackendError::new(error.to_string()))?
+                }
+            };
             // Keep rotated credentials in memory on failure so a later request
             // retries saving, not an exchange using the obsolete refresh token.
             let auth = state.auth.clone();
             let base = state.base.clone();
-            let saved = tokio::task::spawn_blocking(move || auth.save_refreshed(&base, &path))
-                .await
-                .map_err(|error| BackendError::new(error.to_string()))?
-                .map_err(|error| BackendError::new(error.to_string()))?;
+            let saved = tokio::task::spawn_blocking(move || {
+                auth.save_refreshed_locked(&base, &path, &lock)
+            })
+            .await
+            .map_err(|error| BackendError::new(error.to_string()))?
+            .map_err(|error| BackendError::new(error.to_string()))?;
             state.base = saved.clone();
             state.auth = saved;
             state.dirty = false;
         }
+        drop(file_lock);
         if !state.backends.contains_key(model) {
             if !matches!(
                 state.auth.credential("openai"),
@@ -508,5 +563,48 @@ mod tests {
             .await
             .expect("valid request");
         assert_eq!(*calls.lock().expect("calls"), vec!["valid"]);
+    }
+
+    #[tokio::test]
+    async fn sibling_coordinator_adopts_credentials_already_refreshed_on_disk() {
+        let directory = tempfile::tempdir().expect("directory");
+        let path = directory.path().join("auth.json");
+        let count = Arc::new(AtomicUsize::new(0));
+        let observed = Arc::clone(&count);
+        let refresh: Refresh = Arc::new(move |_| {
+            observed.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { Ok(credential("fresh-from-first", u64::MAX)) })
+        });
+        let (first, first_calls) = setup(path.clone(), Arc::clone(&refresh));
+        let (second, second_calls) = setup(path.clone(), refresh);
+        first.initial.save(&path).expect("seed auth file");
+
+        let (one, two) = tokio::join!(
+            send(first.choice("model").backend),
+            send(second.choice("model").backend),
+        );
+        one.expect("first coordinator");
+        two.expect("second coordinator");
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+        assert_eq!(*first_calls.lock().expect("calls"), vec!["fresh-from-first"]);
+        assert_eq!(
+            *second_calls.lock().expect("calls"),
+            vec!["fresh-from-first"]
+        );
+    }
+
+    #[test]
+    fn switching_models_preserves_same_credentials_and_provider() {
+        let mut first = AuthStore::new();
+        first.store("openai", credential("token", u64::MAX));
+        first.activate("openai");
+        first.remember_model("gpt-5");
+
+        let mut second = first.clone();
+        second.remember_model("gpt-5-mini");
+        assert!(first.same_credentials_and_provider(&second));
+
+        second.store("openai", credential("different", u64::MAX));
+        assert!(!first.same_credentials_and_provider(&second));
     }
 }

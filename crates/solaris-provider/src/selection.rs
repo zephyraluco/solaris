@@ -124,11 +124,16 @@ pub struct BackendChoice {
 
 impl BackendChoice {
     /// Nothing to talk to, for `reason`, with `message` explaining the refusal.
-    fn unconnected(reason: CredentialSource, message: String, model: &str) -> Self {
+    fn unconnected(
+        reason: CredentialSource,
+        message: String,
+        model: &str,
+        configuration: Arc<crate::ProviderConfig>,
+    ) -> Self {
         Self {
             backend: Arc::new(UnavailableConnection::new(message)),
             models: Arc::new(crate::UnavailableModels),
-            configuration: Arc::new(crate::ProviderConfig::default()),
+            configuration,
             provider_id: None,
             base_url: None,
             model: model.to_string(),
@@ -168,6 +173,7 @@ pub fn choose_backend(auth: &AuthStore, model: &str, options: BackendOptions) ->
             CredentialSource::Missing,
             "no provider is connected — run /connect to add a credential".to_string(),
             model,
+            options.configuration,
         );
     };
 
@@ -176,6 +182,7 @@ pub fn choose_backend(auth: &AuthStore, model: &str, options: BackendOptions) ->
             CredentialSource::Missing,
             missing_credential_message(spec),
             model,
+            options.configuration,
         );
     };
 
@@ -256,6 +263,7 @@ fn configured_backend(
             CredentialSource::Missing,
             format!("{provider} needs its configured API credential — run /connect"),
             model,
+            Arc::clone(&options.configuration),
         );
     }
     let resolved = options.configuration.resolve(provider, model);
@@ -302,6 +310,7 @@ fn connect(
                 CredentialSource::Missing,
                 format!("could not set up HTTP for {name}: {error}"),
                 model,
+                Arc::clone(&options.configuration),
             );
         }
     };
@@ -346,12 +355,18 @@ const PROMPT_CACHE_KEY: &str = "solaris";
 /// buys routing and nothing else, while a compatible gateway that does not
 /// implement it may reject the whole request — not worth the risk.
 fn is_openai_host(base_url: &str) -> bool {
+    if let Ok(parsed) = reqwest::Url::parse(base_url.trim()) {
+        return parsed
+            .host_str()
+            .is_some_and(|host| host.eq_ignore_ascii_case("api.openai.com"));
+    }
     base_url
+        .trim()
         .split_once("://")
-        .map_or(base_url, |(_, rest)| rest)
-        .split(['/', '?', '#'])
+        .map_or(base_url.trim(), |(_, rest)| rest)
+        .split(['/', '?', '#', ':'])
         .next()
-        .is_some_and(|host| host == "api.openai.com")
+        .is_some_and(|host| host.eq_ignore_ascii_case("api.openai.com"))
 }
 
 /// The base URL a wire should really be called at, given what was configured.

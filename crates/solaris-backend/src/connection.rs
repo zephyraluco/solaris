@@ -6,6 +6,12 @@ type Settlement =
     std::sync::Arc<dyn Fn(Usage, Option<crate::Cost>) -> Result<(), BackendError> + Send + Sync>;
 pub(crate) type StatusObservers =
     std::sync::Arc<std::sync::Mutex<Vec<std::sync::Arc<dyn Fn(String) + Send + Sync>>>>;
+/// One immutable Rig connection for a single completion request, together with
+/// its idempotent settlement state and status observers.
+///
+/// Callers must request a fresh `ModelClient` per completion rather than
+/// reusing one across multiple model calls, because [`ModelClient::settle`]
+/// settles at most once per handle.
 #[derive(Clone)]
 pub struct ModelClient {
     adapter: rig_core::serve::ErasedHandler,
@@ -115,7 +121,8 @@ impl Backend {
     pub(crate) fn model_adapter(
         &self,
     ) -> Result<ModelAdapter<rig_core::operation::Completion>, BackendError> {
-        Ok(ModelAdapter::new("default", self.completion_model(&[])?))
+        let repairs = self.cached_repairs();
+        Ok(ModelAdapter::new("default", self.completion_model(&repairs)?))
     }
     pub(crate) fn prepare_effect(&self, kind: EffectKind) -> Result<EffectKind, BackendError> {
         let EffectKind::Completion { request, stream } = kind else {
@@ -125,7 +132,8 @@ impl Backend {
         if self.capabilities.tool_calling == crate::Support::Unsupported
             && !request.tools.is_empty()
         {
-            return Err(BackendError::new(
+            return Err(BackendError::with_kind(
+                crate::BackendErrorKind::UnsupportedCapability,
                 "this model does not support tool calling; choose another model or disable tools",
             ));
         }
@@ -152,7 +160,10 @@ impl Backend {
                     _ => false,
                 })
         {
-            return Err(BackendError::new("this model does not support image input"));
+            return Err(BackendError::with_kind(
+                crate::BackendErrorKind::UnsupportedCapability,
+                "this model does not support image input",
+            ));
         }
         let mut request = std::sync::Arc::unwrap_or_clone(request);
         request.max_tokens = Some(

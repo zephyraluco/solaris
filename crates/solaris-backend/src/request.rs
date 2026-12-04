@@ -16,6 +16,7 @@ pub(crate) fn execute(
     dispatch: Dispatch,
     status: crate::connection::StatusObservers,
 ) -> Reply {
+    let repairs = backend.cached_repairs();
     let state = Request {
         adapter,
         backend,
@@ -26,7 +27,7 @@ pub(crate) fn execute(
         delivered: false,
         done: false,
         retries: 0,
-        repairs: Vec::new(),
+        repairs,
     };
     Reply::Stream(Box::pin(futures::stream::unfold(
         state,
@@ -78,12 +79,13 @@ impl Request {
                     if !self.delivered
                         && error.http_status == Some(400)
                         && self.backend.wire() == Wire::OpenAiChat
-                        && let Some(repair) = crate::policy::repair_for(
+                        && let Some(repair) = crate::policy::next_repair(
                             error.provider_response_body().unwrap_or_default(),
+                            &self.repairs,
                         )
-                        && !self.repairs.contains(&repair)
                     {
                         self.repairs.push(repair);
+                        self.backend.remember_repair(repair);
                         match self.backend.completion_model(&self.repairs) {
                             Ok(model) => {
                                 self.adapter =
@@ -102,8 +104,10 @@ impl Request {
                     }
                     if !self.delivered && error.is_retryable() && self.retries < http::max_retries()
                     {
-                        let wait =
-                            http::backoff(self.retries, error.retry_after(SystemTime::now()));
+                        let wait = http::backoff_with_jitter(
+                            self.retries,
+                            error.retry_after(SystemTime::now()),
+                        );
                         self.retries += 1;
                         self.stream = None;
                         let observers = self

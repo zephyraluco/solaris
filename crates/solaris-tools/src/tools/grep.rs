@@ -119,9 +119,13 @@ impl Tool for GrepTool {
             Ok(flag) => flag.unwrap_or(false),
             Err(error) => return error,
         };
-        let context = match optional_count_arg(&input, "context") {
-            Ok(context) => context.unwrap_or(0),
-            Err(error) => return error,
+        let context = match input.get("context") {
+            None | Some(Value::Null) => 0,
+            Some(Value::Number(value)) => match value.as_u64() {
+                Some(count) => usize::try_from(count).unwrap_or(usize::MAX),
+                None => return ToolOutput::error("`context` must be a non-negative integer"),
+            },
+            Some(_) => return ToolOutput::error("`context` must be a non-negative integer"),
         };
         let limit = match optional_count_arg(&input, "limit") {
             Ok(limit) => limit.unwrap_or(self.default_limit),
@@ -154,6 +158,11 @@ impl Tool for GrepTool {
 
         let (matches, capped) = parse_ripgrep(&output.stdout, limit);
         if matches.is_empty() {
+            if output.truncated {
+                return ToolOutput::ok(
+                    "[search output truncated at the 2 MiB capture limit before a complete match; narrow the query]",
+                );
+            }
             return ToolOutput::ok(format!("no matches for `{pattern}` in {search_path}"));
         }
 
@@ -165,6 +174,11 @@ impl Tool for GrepTool {
             notices.push(format!(
                 "stopped at {limit} matches; raise `limit` for more"
             ));
+        }
+        if output.truncated {
+            notices.push(
+                "search output truncated at the 2 MiB capture limit; narrow the query".to_string(),
+            );
         }
         if let Some(notice) = truncation.notice(self.limits) {
             notices.push(notice);
@@ -195,6 +209,8 @@ fn ripgrep_args(
         "--line-number".to_string(),
         "--color=never".to_string(),
         "--hidden".to_string(),
+        "--no-require-git".to_string(),
+        "--glob=!.git".to_string(),
     ];
     if ignore_case {
         args.push("--ignore-case".to_string());
@@ -203,8 +219,7 @@ fn ripgrep_args(
         args.push("--fixed-strings".to_string());
     }
     if let Some(glob) = glob {
-        args.push("--glob".to_string());
-        args.push(glob.to_string());
+        args.push(format!("--glob={glob}"));
     }
     if context > 0 {
         args.push("--context".to_string());
@@ -250,7 +265,7 @@ fn parse_ripgrep(stdout: &str, limit: usize) -> (Vec<String>, bool) {
         let text = data["lines"]["text"]
             .as_str()
             .unwrap_or_default()
-            .trim_end_matches('\n');
+            .trim_end_matches(&['\r', '\n'][..]);
         lines.push(format!("{path}{separator}{number}{separator}{text}"));
     }
 
@@ -304,10 +319,11 @@ mod tests {
                 "--line-number",
                 "--color=never",
                 "--hidden",
+                "--no-require-git",
+                "--glob=!.git",
                 "--ignore-case",
                 "--fixed-strings",
-                "--glob",
-                "*.rs",
+                "--glob=*.rs",
                 "--context",
                 "2",
                 "--",

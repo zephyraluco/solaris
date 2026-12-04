@@ -56,7 +56,7 @@ pub enum Support {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct ModelCapabilities {
     pub tool_calling: Support,
     pub structured_output: Support,
@@ -73,10 +73,19 @@ pub struct ModelCapabilities {
 }
 
 /// An inline image, encoded once by the file/MCP boundary and carried on the wire.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InlineImage {
     pub media_type: String,
     pub data: String,
+}
+
+impl std::fmt::Debug for InlineImage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("InlineImage")
+            .field("media_type", &self.media_type)
+            .field("data_bytes", &self.data.len())
+            .finish()
+    }
 }
 
 /// Current context occupancy; independent from cumulative task billing.

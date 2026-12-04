@@ -96,10 +96,17 @@ pub fn parse_key_spec(spec: &str) -> Option<(KeyCode, KeyModifiers)> {
     code.map(|code| (code, modifiers))
 }
 
+#[derive(Debug, Clone)]
+struct KeybindingEntry {
+    action: String,
+    spec: String,
+    parsed: Option<(KeyCode, KeyModifiers)>,
+}
+
 /// Action → key-spec bindings with sensible defaults.
 #[derive(Debug, Clone)]
 pub struct Keybindings {
-    entries: Vec<(String, String)>,
+    entries: Vec<KeybindingEntry>,
 }
 
 impl Default for Keybindings {
@@ -111,18 +118,26 @@ impl Default for Keybindings {
 impl Keybindings {
     /// Default bindings.
     pub fn new() -> Self {
+        let defaults = [
+            ("submit", "enter"),
+            ("newline", "alt+enter"),
+            ("quit", "ctrl+c"),
+            ("help", "f1"),
+            ("toggle_mode", "tab"),
+            ("clear", "ctrl+l"),
+            ("theme", "ctrl+t"),
+            ("scroll_up", "pageup"),
+            ("scroll_down", "pagedown"),
+        ];
         Self {
-            entries: vec![
-                ("submit".into(), "enter".into()),
-                ("newline".into(), "alt+enter".into()),
-                ("quit".into(), "ctrl+c".into()),
-                ("help".into(), "f1".into()),
-                ("toggle_mode".into(), "tab".into()),
-                ("clear".into(), "ctrl+l".into()),
-                ("theme".into(), "ctrl+t".into()),
-                ("scroll_up".into(), "pageup".into()),
-                ("scroll_down".into(), "pagedown".into()),
-            ],
+            entries: defaults
+                .into_iter()
+                .map(|(action, spec)| KeybindingEntry {
+                    action: action.into(),
+                    spec: spec.into(),
+                    parsed: parse_key_spec(spec),
+                })
+                .collect(),
         }
     }
 
@@ -130,10 +145,16 @@ impl Keybindings {
     pub fn set(&mut self, action: impl Into<String>, spec: impl Into<String>) {
         let action = action.into();
         let spec = spec.into();
-        if let Some(entry) = self.entries.iter_mut().find(|(a, _)| *a == action) {
-            entry.1 = spec;
+        let parsed = parse_key_spec(&spec);
+        if let Some(entry) = self.entries.iter_mut().find(|entry| entry.action == action) {
+            entry.spec = spec;
+            entry.parsed = parsed;
         } else {
-            self.entries.push((action, spec));
+            self.entries.push(KeybindingEntry {
+                action,
+                spec,
+                parsed,
+            });
         }
     }
 
@@ -141,25 +162,47 @@ impl Keybindings {
     pub fn spec(&self, action: &str) -> Option<&str> {
         self.entries
             .iter()
-            .find(|(a, _)| a == action)
-            .map(|(_, spec)| spec.as_str())
+            .find(|entry| entry.action == action)
+            .map(|entry| entry.spec.as_str())
     }
 
     /// Whether `key` triggers `action`.
     pub fn matches(&self, action: &str, key: &KeyEvent) -> bool {
-        let Some(spec) = self.spec(action) else {
-            return false;
-        };
-        let Some((code, modifiers)) = parse_key_spec(spec) else {
+        let Some((code, modifiers)) = self
+            .entries
+            .iter()
+            .find(|entry| entry.action == action)
+            .and_then(|entry| entry.parsed)
+        else {
             return false;
         };
         let relevant = KeyModifiers::CONTROL | KeyModifiers::ALT;
-        if modifiers.is_empty() {
-            // Bare keys must not carry Ctrl/Alt, but Shift is tolerated because
-            // many terminals report it for shifted letters.
-            !key.modifiers.intersects(relevant) && key.code == code
+        // Terminals commonly report Shift+Tab as `KeyCode::BackTab` (with or
+        // without `SHIFT`), so accept both forms when matching `shift+tab`.
+        if code == KeyCode::Tab && modifiers == KeyModifiers::SHIFT {
+            return !key.modifiers.intersects(relevant)
+                && (key.code == KeyCode::BackTab
+                    || (key.code == KeyCode::Tab
+                        && key.modifiers.contains(KeyModifiers::SHIFT)));
+        }
+        let code_matches = match (code, key.code) {
+            (KeyCode::Char(expected), KeyCode::Char(actual)) => {
+                expected.eq_ignore_ascii_case(&actual)
+            }
+            (expected, actual) => expected == actual,
+        };
+        if !code_matches {
+            return false;
+        }
+        let expected_ctrl_alt = modifiers & relevant;
+        let actual_ctrl_alt = key.modifiers & relevant;
+        if expected_ctrl_alt != actual_ctrl_alt {
+            return false;
+        }
+        if modifiers.contains(KeyModifiers::SHIFT) {
+            key.modifiers.contains(KeyModifiers::SHIFT)
         } else {
-            key.code == code && key.modifiers.contains(modifiers)
+            true
         }
     }
 }

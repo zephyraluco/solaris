@@ -66,12 +66,21 @@ impl Credential {
 
 /// Mask all but the last four characters, as the wizard does on screen.
 pub fn mask_secret(value: &str) -> String {
-    let chars: Vec<char> = value.chars().collect();
-    if chars.len() <= 4 {
+    let total = value.chars().count();
+    if total <= 4 {
         return value.to_string();
     }
-    let tail: String = chars[chars.len() - 4..].iter().collect();
-    format!("{}{}", "\u{2022}".repeat(chars.len() - 4), tail)
+    let masked = total - 4;
+    let tail_start = value
+        .char_indices()
+        .nth(masked)
+        .map_or(value.len(), |(index, _)| index);
+    let mut out = String::with_capacity(masked * '\u{2022}'.len_utf8() + (value.len() - tail_start));
+    for _ in 0..masked {
+        out.push('\u{2022}');
+    }
+    out.push_str(&value[tail_start..]);
+    out
 }
 
 /// The provider requests go to, and the model chosen for it.
@@ -97,7 +106,51 @@ pub struct AuthStore {
     active: Option<Active>,
 }
 
-static AUTH_WRITES: std::sync::Mutex<()> = std::sync::Mutex::new(());
+/// Cross-process exclusive lock for an auth file and its refresh cycle.
+///
+/// Each acquisition opens a fresh handle to `<auth_path>.lock` and locks it via
+/// `std::fs::File::lock`, serialising both sibling threads (per-handle lock on
+/// Windows and BSD/Linux `flock`) and separate processes.
+pub(crate) struct AuthFileLock {
+    file: std::fs::File,
+}
+
+impl AuthFileLock {
+    pub(crate) fn acquire(path: &std::path::Path) -> Result<Self, AuthError> {
+        let parent = parent_dir(path);
+        std::fs::create_dir_all(parent)?;
+        let lock_path = lock_path_for(path);
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(lock_path)?;
+        file.lock()?;
+        Ok(Self { file })
+    }
+}
+
+impl Drop for AuthFileLock {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
+}
+
+fn parent_dir(path: &std::path::Path) -> &std::path::Path {
+    path.parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(std::path::Path::new("."))
+}
+
+fn lock_path_for(path: &std::path::Path) -> std::path::PathBuf {
+    let mut name = path
+        .file_name()
+        .map(std::ffi::OsStr::to_os_string)
+        .unwrap_or_else(|| std::ffi::OsString::from("auth"));
+    name.push(".lock");
+    path.with_file_name(name)
+}
 
 impl AuthStore {
     /// An empty store.
@@ -175,44 +228,56 @@ impl AuthStore {
         self.entries.keys().map(String::as_str).collect()
     }
 
+    /// Whether another store has the same credentials and active provider
+    /// (ignoring model-only changes).
+    pub(crate) fn same_credentials_and_provider(&self, other: &Self) -> bool {
+        self.entries == other.entries && self.active_provider() == other.active_provider()
+    }
+
     /// Serialize for persistence.
     pub fn to_json(&self) -> Result<String, AuthError> {
         serde_json::to_string_pretty(self).map_err(|error| AuthError::Encode(error.to_string()))
     }
 
+    /// Read the latest persisted snapshot while holding `AuthFileLock`.
+    pub(crate) fn load_locked(
+        path: &std::path::Path,
+        _lock: &AuthFileLock,
+    ) -> Result<Option<Self>, AuthError> {
+        match std::fs::read_to_string(path) {
+            Ok(text) => Self::from_json(&text).map(Some),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    }
+
     /// Atomically replace private credentials, including rotating OAuth tokens.
     pub fn save(&self, path: &std::path::Path) -> Result<(), AuthError> {
-        let _guard = AUTH_WRITES
-            .lock()
-            .map_err(|_| std::io::Error::other("credential write lock poisoned"))?;
+        let _guard = AuthFileLock::acquire(path)?;
         self.save_unlocked(path)
     }
     /// Apply explicit changes to the latest snapshot, preserving concurrently rotated tokens.
     pub fn save_changes(&self, base: &Self, path: &std::path::Path) -> Result<Self, AuthError> {
-        self.merge_file(base, path, |_, _| true)
+        let lock = AuthFileLock::acquire(path)?;
+        self.merge_file_locked(base, path, &lock, |_, _| true)
     }
     /// A background rotation must not resurrect a credential removed or replaced by the user.
-    pub(crate) fn save_refreshed(
+    pub(crate) fn save_refreshed_locked(
         &self,
         base: &Self,
         path: &std::path::Path,
+        lock: &AuthFileLock,
     ) -> Result<Self, AuthError> {
-        self.merge_file(base, path, |current, previous| current == previous)
+        self.merge_file_locked(base, path, lock, |current, previous| current == previous)
     }
-    fn merge_file(
+    fn merge_file_locked(
         &self,
         base: &Self,
         path: &std::path::Path,
+        lock: &AuthFileLock,
         replace: impl Fn(Option<&Credential>, Option<&Credential>) -> bool,
     ) -> Result<Self, AuthError> {
-        let _guard = AUTH_WRITES
-            .lock()
-            .map_err(|_| std::io::Error::other("credential write lock poisoned"))?;
-        let mut latest = match std::fs::read_to_string(path) {
-            Ok(text) => Self::from_json(&text)?,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => base.clone(),
-            Err(error) => return Err(error.into()),
-        };
+        let mut latest = Self::load_locked(path, lock)?.unwrap_or_else(|| base.clone());
         let keys: std::collections::BTreeSet<_> =
             base.entries.keys().chain(self.entries.keys()).collect();
         for key in keys {
@@ -234,10 +299,7 @@ impl AuthStore {
     }
     fn save_unlocked(&self, path: &std::path::Path) -> Result<(), AuthError> {
         use std::io::Write;
-        let parent = path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(std::path::Path::new("."));
+        let parent = parent_dir(path);
         std::fs::create_dir_all(parent)?;
         let mut file = tempfile::NamedTempFile::new_in(parent)?;
         file.write_all(self.to_json()?.as_bytes())?;

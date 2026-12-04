@@ -5,7 +5,7 @@
 //! so closing via keyboard, mouse, or dropping the overlay stack can never
 //! lose a cancellation or fire twice.
 
-use crossterm::event::{KeyCode, KeyEvent, MouseButton, MouseEvent, MouseEventKind};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
@@ -515,10 +515,18 @@ impl Component for ConfirmDialog {
                 self.accept = !self.accept;
                 KeyResult::Handled
             }
-            KeyCode::Char('y') | KeyCode::Char('Y') if key.modifiers.is_empty() => {
+            KeyCode::Char('y') | KeyCode::Char('Y')
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
                 self.finish(true)
             }
-            KeyCode::Char('n') | KeyCode::Char('N') if key.modifiers.is_empty() => {
+            KeyCode::Char('n') | KeyCode::Char('N')
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
                 self.finish(false)
             }
             _ => KeyResult::Ignored,
@@ -773,5 +781,37 @@ impl Component for TextDialog {
         let rows = self.source.lines_for(inner_width).len().max(1) as u16;
         // panel padding 2 + title 1 + blank 1 + content + blank 1 + hint 1 = rows + 6
         Some(rows.saturating_add(6))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    #[test]
+    fn confirm_dialog_accepts_shifted_y_and_n() {
+        let answer = Rc::new(Cell::new(None));
+        let slot = Rc::clone(&answer);
+        let mut dialog = ConfirmDialog::new("Confirm", "Proceed?", &Theme::dark(), move |ok| {
+            slot.set(Some(ok));
+        });
+        assert_eq!(
+            dialog.handle_key(KeyEvent::new(KeyCode::Char('Y'), KeyModifiers::SHIFT)),
+            KeyResult::Confirmed
+        );
+        assert_eq!(answer.get(), Some(true));
+
+        let declined = Rc::new(Cell::new(None));
+        let slot = Rc::clone(&declined);
+        let mut dialog = ConfirmDialog::new("Confirm", "Proceed?", &Theme::dark(), move |ok| {
+            slot.set(Some(ok));
+        });
+        assert_eq!(
+            dialog.handle_key(KeyEvent::new(KeyCode::Char('N'), KeyModifiers::SHIFT)),
+            KeyResult::Cancelled
+        );
+        assert_eq!(declined.get(), Some(false));
     }
 }

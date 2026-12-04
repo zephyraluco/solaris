@@ -17,20 +17,37 @@ impl crate::Backend {
             Some(id) => Cow::Owned(id.clone()),
             None => Cow::Borrowed(super::client::session_id()),
         };
+        let session_header = self.endpoint.session_header.map(|name| {
+            let parsed_name = reqwest::header::HeaderName::from_bytes(name.as_bytes());
+            let parsed_value = match &session {
+                Cow::Borrowed(static_id) => {
+                    Ok(reqwest::header::HeaderValue::from_static(static_id))
+                }
+                Cow::Owned(id) => reqwest::header::HeaderValue::from_str(id),
+            };
+            (parsed_name, parsed_value)
+        });
+        let account = self
+            .chatgpt
+            .as_ref()
+            .map(|(account, _)| account.parse::<reqwest::header::HeaderValue>());
         DynHttpClient::new(rig_reqwest::ReqwestClient::from(self.client.clone())).with_middleware(
             RequestOptions {
-                session_header: self.endpoint.session_header,
-                session,
-                account: self.chatgpt.as_ref().map(|(account, _)| account.clone()),
+                session_header,
+                account,
                 repairs: repairs.to_vec(),
             },
         )
     }
 }
 struct RequestOptions {
-    session_header: Option<&'static str>,
-    session: Cow<'static, str>,
-    account: Option<String>,
+    session_header: Option<(
+        std::result::Result<reqwest::header::HeaderName, reqwest::header::InvalidHeaderName>,
+        std::result::Result<reqwest::header::HeaderValue, reqwest::header::InvalidHeaderValue>,
+    )>,
+    account: Option<
+        std::result::Result<reqwest::header::HeaderValue, reqwest::header::InvalidHeaderValue>,
+    >,
     repairs: Vec<crate::policy::Repair>,
 }
 impl HttpMiddleware for RequestOptions {
@@ -40,25 +57,23 @@ impl HttpMiddleware for RequestOptions {
         headers: &'a mut HeaderMap,
     ) -> WasmBoxedFuture<'a, Result<()>> {
         Box::pin(async move {
-            if let Some(name) = self.session_header {
-                let name = reqwest::header::HeaderName::from_bytes(name.as_bytes())
-                    .map_err(rig_core::http_client::Error::permanent)?;
-                let value = match &self.session {
-                    Cow::Borrowed(static_id) => {
-                        reqwest::header::HeaderValue::from_static(static_id)
-                    }
-                    Cow::Owned(id) => reqwest::header::HeaderValue::from_str(id)
-                        .map_err(rig_core::http_client::Error::permanent)?,
-                };
+            if let Some((name, value)) = &self.session_header {
+                let name = name
+                    .as_ref()
+                    .map_err(|error| rig_core::http_client::Error::permanent(error.to_string()))?
+                    .clone();
+                let value = value
+                    .as_ref()
+                    .map_err(|error| rig_core::http_client::Error::permanent(error.to_string()))?
+                    .clone();
                 headers.insert(name, value);
             }
             if let Some(account) = &self.account {
-                headers.insert(
-                    "chatgpt-account-id",
-                    account
-                        .parse()
-                        .map_err(rig_core::http_client::Error::permanent)?,
-                );
+                let value = account
+                    .as_ref()
+                    .map_err(|error| rig_core::http_client::Error::permanent(error.to_string()))?
+                    .clone();
+                headers.insert("chatgpt-account-id", value);
                 headers.insert(
                     "originator",
                     reqwest::header::HeaderValue::from_static("solaris"),

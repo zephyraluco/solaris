@@ -340,8 +340,14 @@ impl Component for SelectList {
     fn handle_key(&mut self, key: KeyEvent) -> KeyResult {
         if key
             .modifiers
-            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SHIFT)
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
         {
+            return KeyResult::Ignored;
+        }
+        // Allow Shift for character filtering (uppercase letters and shifted
+        // punctuation on terminals that report `SHIFT`), while keeping navigation
+        // keys unadorned.
+        if key.modifiers.contains(KeyModifiers::SHIFT) && !matches!(key.code, KeyCode::Char(_)) {
             return KeyResult::Ignored;
         }
 
@@ -621,5 +627,16 @@ mod tests {
             list.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::empty())),
             KeyResult::Cancelled
         );
+    }
+
+    #[test]
+    fn shifted_uppercase_characters_filter_items() {
+        let mut list = SelectList::new(items());
+        assert_eq!(
+            list.handle_key(KeyEvent::new(KeyCode::Char('M'), KeyModifiers::SHIFT)),
+            KeyResult::Handled
+        );
+        assert_eq!(list.query, "M");
+        assert_eq!(list.selected_item().unwrap().value, "model");
     }
 }

@@ -6,7 +6,8 @@ use std::path::Path;
 
 pub const MAX_IMAGE_BYTES: usize = 8 * 1024 * 1024;
 
-fn media_type(bytes: &[u8]) -> Option<&'static str> {
+/// Detect a supported image media type from its leading magic bytes.
+pub fn detect_media_type(bytes: &[u8]) -> Option<&'static str> {
     if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
         Some("image/png")
     } else if bytes.starts_with(b"\xff\xd8\xff") {
@@ -24,8 +25,15 @@ fn media_type(bytes: &[u8]) -> Option<&'static str> {
 pub fn read_image(path: &Path) -> io::Result<Option<InlineImage>> {
     let mut file = std::fs::File::open(path)?;
     let mut prefix = [0u8; 16];
-    let count = file.read(&mut prefix)?;
-    if media_type(&prefix[..count]).is_none() {
+    let mut count = 0;
+    while count < prefix.len() {
+        let read = file.read(&mut prefix[count..])?;
+        if read == 0 {
+            break;
+        }
+        count += read;
+    }
+    if detect_media_type(&prefix[..count]).is_none() {
         return Ok(None);
     }
     let mut bytes = prefix[..count].to_vec();
@@ -36,7 +44,7 @@ pub fn read_image(path: &Path) -> io::Result<Option<InlineImage>> {
 
 /// Identify and encode an in-memory image within the attachment size limit.
 pub fn from_bytes(bytes: &[u8]) -> io::Result<Option<InlineImage>> {
-    let Some(media_type) = media_type(bytes) else {
+    let Some(media_type) = detect_media_type(bytes) else {
         return Ok(None);
     };
     if bytes.len() > MAX_IMAGE_BYTES {

@@ -133,6 +133,7 @@ pub struct Agent {
     /// Messages to run as the turn after this one.
     follow_up: Queue,
     resources: Arc<RwLock<ResourceSnapshot>>,
+    validators: crate::execution::ValidatorCache,
 }
 
 impl Agent {
@@ -212,6 +213,7 @@ impl Agent {
             steering,
             follow_up,
             resources,
+            validators: Default::default(),
         };
         agent.rebuild_prompts();
         agent
@@ -347,6 +349,7 @@ impl Agent {
             steering: self.steering.clone(),
             follow_up: self.follow_up.clone(),
             resources: Arc::clone(&self.resources),
+            validators: Arc::clone(&self.validators),
         };
         agent.rebuild_prompts();
         agent
@@ -420,10 +423,15 @@ impl Agent {
                 services: self.services.clone(),
                 kind: crate::UsageKind::Manual,
             });
+        let window = self.context_window();
+        let compaction = self
+            .options
+            .compaction
+            .for_window(window, self.capabilities().output_budget);
         tokio::select! {
             biased;
             _ = execution::wait_for_cancel(&cancel) => None,
-            result = execution::compact_now(&inner, &self.conversation, self.options.compaction, &cancel) => result,
+            result = execution::compact_now(&inner, &self.conversation, compaction, window, &cancel) => result,
         }
     }
 
@@ -756,6 +764,7 @@ impl Agent {
             model_key: self.model_key(mode),
             base_id: cached.header.base_id,
             subagent,
+            validators: Arc::clone(&self.validators),
         })
     }
 }

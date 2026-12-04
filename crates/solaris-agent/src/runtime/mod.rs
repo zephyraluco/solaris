@@ -177,6 +177,24 @@ impl Runtime {
             .find(|session| session.snapshot().session_id == id)
             .cloned()
     }
+    /// Stop and remove a loaded session from this runtime, releasing its lease
+    /// and in-memory event buffer.
+    pub fn close(&self, id: &str) -> bool {
+        let removed = {
+            let mut sessions = self.sessions.lock().unwrap_or_else(|p| p.into_inner());
+            let key = sessions
+                .iter()
+                .find(|(key, session)| key.as_str() == id || session.snapshot().session_id == id)
+                .map(|(key, _)| key.clone());
+            key.and_then(|key| sessions.remove(&key))
+        };
+        if let Some(session) = removed {
+            session.shutdown();
+            true
+        } else {
+            false
+        }
+    }
     pub fn jobs(&self) -> crate::Jobs {
         self.jobs.clone()
     }
@@ -508,7 +526,13 @@ async fn serve(
     let mut closed = core.closed.subscribe();
     let mut deferred = std::collections::VecDeque::<Request>::new();
     let mut job_changes = jobs.subscribe();
-    let mut progress = jobs.progress();
+    let mut progress_owner = core
+        .snapshot
+        .read()
+        .unwrap_or_else(|p| p.into_inner())
+        .session_id
+        .clone();
+    let mut progress = jobs.progress_for(&progress_owner);
     let mut next_id = core
         .snapshot
         .read()
@@ -518,6 +542,20 @@ async fn serve(
     let mut active: Option<Active> = None;
     loop {
         if *closed.borrow() {
+            break;
+        }
+        if let Some(core) = weak.upgrade() {
+            let current_owner = core
+                .snapshot
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .session_id
+                .clone();
+            if current_owner != progress_owner {
+                progress_owner = current_owner;
+                progress = jobs.progress_for(&progress_owner);
+            }
+        } else {
             break;
         }
         if active.is_none() && deferred.is_empty() {
@@ -628,14 +666,26 @@ async fn serve(
                 let Some(core) = weak.upgrade() else { break };
                 let state = core.snapshot.read().unwrap_or_else(|p| p.into_inner()).clone();
                 match event {
-                    Ok((owner, event)) if owner == state.session_id => {
+                    Ok(event) => {
                         let event = publish(&core, active.as_ref().map(|run|run.id), state.mode, event);
                         if let Some(run) = &active && let Some(output) = &run.output { let _ = output.send(event); }
                     }
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                        publish(&core, None, state.mode, AgentEvent::Error("background progress subscriber lagged; consult the child session journal".into()));
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                        // Never emit terminal `AgentEvent::Error` here: an active
+                        // turn may still be running and must retain its terminal contract.
+                        publish(
+                            &core,
+                            active.as_ref().map(|run| run.id),
+                            state.mode,
+                            AgentEvent::Status(format!(
+                                "background progress lagged ({skipped} events skipped); consult the child session journal"
+                            )),
+                        );
                     }
-                    _ => {}
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                        progress = jobs.progress_for(&state.session_id);
+                        progress_owner = state.session_id;
+                    }
                 }
             }
             _ = job_changes.changed() => {},
@@ -902,6 +952,33 @@ mod tests {
                 .count(),
             1500
         );
+    }
+
+    #[tokio::test]
+    async fn late_durable_subscription_pages_past_1024_events_on_idle_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::SessionStore::open(&dir.path().join("sessions.sqlite")).unwrap();
+        let journal = store.create(dir.path(), "fixture", None).unwrap();
+        let runtime = runtime();
+        runtime.attach_journal(journal).unwrap();
+        for index in 0..1500 {
+            publish(
+                &runtime.core,
+                Some(9),
+                crate::Mode::Default,
+                AgentEvent::TextDelta(index.to_string()),
+            );
+        }
+        // Subscribing after all 1500 events have already landed must still page
+        // through the entire history without blocking at the 1024-row page limit.
+        let mut observer = runtime.subscribe_from(0);
+        for sequence in 1..=1500 {
+            let event = tokio::time::timeout(std::time::Duration::from_secs(3), observer.next())
+                .await
+                .expect("late subscription stalled past page boundary")
+                .unwrap();
+            assert_eq!(event.sequence, Some(sequence));
+        }
     }
 
     #[tokio::test]

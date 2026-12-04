@@ -71,6 +71,9 @@ impl Truncation {
         );
         match self.removed {
             Removed::None => None,
+            Removed::Back if self.removed_lines == 0 => {
+                Some(format!("[output truncated to the first {budget}]"))
+            }
             Removed::Back => Some(format!(
                 "[output truncated to the first {budget}; {} more line(s) follow]",
                 self.removed_lines
@@ -88,36 +91,45 @@ pub fn head(text: &str, limits: Limits) -> Truncation {
     let mut content = String::new();
     let mut kept = 0usize;
     let mut total = 0usize;
+    let mut stopped = false;
+    let mut clipped = false;
 
     for line in text.lines() {
         total += 1;
-        if kept >= limits.max_lines {
+        if stopped || kept >= limits.max_lines {
             continue;
         }
-        let separator = usize::from(!content.is_empty());
+        let separator = usize::from(kept > 0);
         if content.len() + separator + line.len() <= limits.max_bytes {
             if separator == 1 {
                 content.push('\n');
             }
             content.push_str(line);
             kept += 1;
-        } else if content.is_empty() {
+        } else if kept == 0 {
             // Not even one line fits whole: keep the part that does rather than
-            // handing back nothing at all.
-            content = clip_to_bytes(text, limits.max_bytes);
+            // handing back nothing at all, then stop so later lines are never
+            // stitched past the clipped prefix.
+            content = clip_to_bytes(line, limits.max_bytes);
             kept += 1;
+            clipped = true;
+            stopped = true;
+        } else {
+            stopped = true;
         }
     }
 
-    let mut truncation = Truncation {
-        content,
-        removed_lines: total - kept,
-        removed: Removed::None,
+    let removed_lines = total - kept;
+    let removed = if removed_lines > 0 || clipped {
+        Removed::Back
+    } else {
+        Removed::None
     };
-    if truncation.removed_lines > 0 {
-        truncation.removed = Removed::Back;
+    Truncation {
+        content,
+        removed_lines,
+        removed,
     }
-    truncation
 }
 
 /// Keep the tail of `text`.
@@ -256,9 +268,27 @@ mod tests {
         let text = "x".repeat(100);
         let result = head(&text, small(10, 10));
         assert_eq!(result.content, "x".repeat(10));
+        assert!(result.truncated());
+        assert_eq!(result.removed, Removed::Back);
+        assert!(result.notice(small(10, 10)).is_some());
 
         let result = tail(&text, small(10, 10));
         assert_eq!(result.content, "x".repeat(10));
+    }
+
+    #[test]
+    fn head_stops_at_byte_limit_without_skipping_to_later_short_lines() {
+        let result = head("aa\nbbbbbbbbbb\nc", small(100, 6));
+        assert_eq!(result.content, "aa");
+        assert_eq!(result.removed_lines, 2);
+        assert_eq!(result.removed, Removed::Back);
+    }
+
+    #[test]
+    fn head_preserves_leading_blank_lines() {
+        let result = head("\n\nhello", small(10, 1024));
+        assert_eq!(result.content, "\n\nhello");
+        assert!(!result.truncated());
     }
 
     #[test]

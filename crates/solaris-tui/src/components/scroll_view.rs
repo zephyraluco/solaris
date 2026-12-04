@@ -103,7 +103,8 @@ impl Component for ScrollView {
             .content
             .desired_height(area.width)
             .unwrap_or(area.height);
-        let canvas_height = natural.max(area.height);
+        let max_rows = u16::try_from(MAX_CANVAS_ROWS).unwrap_or(u16::MAX);
+        let canvas_height = natural.max(area.height).min(max_rows.max(area.height));
         self.max_offset = canvas_height.saturating_sub(area.height);
 
         if self.follow_end {
@@ -115,7 +116,8 @@ impl Component for ScrollView {
             Some(cache) => {
                 cache.width != area.width
                     || cache.height != canvas_height
-                    || (version != 0 && cache.version != version)
+                    || version == 0
+                    || cache.version != version
             }
             None => true,
         };
@@ -280,5 +282,34 @@ mod tests {
             modifiers: KeyModifiers::empty(),
         };
         assert_eq!(view.handle_mouse(outside), MouseResult::Ignored);
+    }
+
+    #[test]
+    fn zero_version_child_rebuilds_cache_every_frame() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        struct CountingChild(Arc<AtomicUsize>);
+        impl Component for CountingChild {
+            fn render(&mut self, buf: &mut Buffer, area: Rect) {
+                let n = self.0.fetch_add(1, Ordering::SeqCst) + 1;
+                buf.set_string(area.x, area.y, format!("{n}"), ratatui::style::Style::default());
+            }
+            fn desired_height(&mut self, _width: u16) -> Option<u16> {
+                Some(1)
+            }
+        }
+
+        let renders = Arc::new(AtomicUsize::new(0));
+        let mut view = ScrollView::new(Box::new(CountingChild(Arc::clone(&renders))));
+        let area = Rect::new(0, 0, 10, 1);
+        let mut buf = buffer(10, 1);
+        view.render(&mut buf, area);
+        assert_eq!(buf[(0, 0)].symbol(), "1");
+        view.render(&mut buf, area);
+        assert_eq!(buf[(0, 0)].symbol(), "2");
+        assert_eq!(renders.load(Ordering::SeqCst), 2);
     }
 }

@@ -10,13 +10,21 @@ pub enum Repair {
     UseMaxCompletionTokens,
 }
 
-/// The repair a rejected request is asking for, if it names a field we know.
-pub fn repair_for(body: &str) -> Option<Repair> {
-    if body.contains("stream_options") {
-        return Some(Repair::DropStreamOptions);
-    }
-    if body.contains("max_completion_tokens") {
-        return Some(Repair::UseMaxCompletionTokens);
+/// The next unapplied repair requested by a 400 response body.
+///
+/// Inspects the structured provider error message first when available, falling
+/// back to the raw body, and skips repairs already applied so one field name
+/// cannot shadow another when a gateway mentions both.
+pub fn next_repair(body: &str, applied: &[Repair]) -> Option<Repair> {
+    let extracted = crate::http::provider_message(body);
+    let haystack = extracted.as_deref().unwrap_or(body);
+    for (needle, repair) in [
+        ("stream_options", Repair::DropStreamOptions),
+        ("max_completion_tokens", Repair::UseMaxCompletionTokens),
+    ] {
+        if !applied.contains(&repair) && (haystack.contains(needle) || body.contains(needle)) {
+            return Some(repair);
+        }
     }
     None
 }
@@ -44,7 +52,7 @@ pub fn apply_repair(body: &mut Value, repair: Repair) {
 
 #[cfg(test)]
 mod repair_tests {
-    use super::{Repair, apply_repair, repair_for};
+    use super::{Repair, apply_repair, next_repair};
     use serde_json::json;
 
     #[test]
@@ -58,9 +66,26 @@ mod repair_tests {
         apply_repair(&mut body, Repair::UseMaxCompletionTokens);
         assert_eq!(body["max_completion_tokens"], 8192);
         assert_eq!(
-            repair_for("use max_completion_tokens"),
+            next_repair("use max_completion_tokens", &[]),
             Some(Repair::UseMaxCompletionTokens)
         );
-        assert_eq!(repair_for("invalid credentials"), None);
+        assert_eq!(next_repair("invalid credentials", &[]), None);
+    }
+
+    #[test]
+    fn next_repair_does_not_shadow_second_field_after_first_is_applied() {
+        let body = "unsupported fields: stream_options and max_completion_tokens";
+        assert_eq!(next_repair(body, &[]), Some(Repair::DropStreamOptions));
+        assert_eq!(
+            next_repair(body, &[Repair::DropStreamOptions]),
+            Some(Repair::UseMaxCompletionTokens)
+        );
+        assert_eq!(
+            next_repair(
+                body,
+                &[Repair::DropStreamOptions, Repair::UseMaxCompletionTokens]
+            ),
+            None
+        );
     }
 }

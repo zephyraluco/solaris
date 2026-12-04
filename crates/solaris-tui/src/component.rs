@@ -72,10 +72,7 @@ pub trait Component {
         MouseResult::Ignored
     }
 
-    /// Handle a bracketed-paste payload.
-    ///
-    /// On Windows bracketed paste is disabled, so pasted text arrives as key
-    /// events instead and this is never called.
+    /// Handle a pasted text payload (from bracketed paste or burst coalescing).
     fn handle_paste(&mut self, text: &str) -> KeyResult {
         let _ = text;
         KeyResult::Ignored

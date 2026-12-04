@@ -21,14 +21,14 @@ impl App {
             .sync_prompt(status_state, !self.overlay_open());
 
         let spinner = self.session.is_streaming().then_some(self.spinner_frame);
-        let welcome = self.welcome_data();
+        let welcome = self.session.turns.is_empty().then(|| self.welcome_data());
         self.session_page.render(
             buf,
             area,
             &mut self.session,
             &self.theme,
             spinner,
-            &welcome,
+            welcome.as_ref(),
             &self.selection,
             self.notifications.current(),
         );

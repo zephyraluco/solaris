@@ -34,6 +34,10 @@ use crate::tasks::{SUBAGENT_TOOL, SubagentRunner};
 /// burst of processes. A round containing a tool that must run alone ignores it.
 pub const DEFAULT_MAX_PARALLEL: usize = 4;
 
+pub(crate) type ValidatorCache = Arc<
+    std::sync::Mutex<std::collections::HashMap<String, Result<Arc<jsonschema::Validator>, String>>>,
+>;
+
 /// Everything one turn needs, gathered so the loop can outlive the call that
 /// started it.
 pub(crate) struct TurnInput {
@@ -63,6 +67,7 @@ pub(crate) struct TurnInput {
     pub model_key: String,
     pub base_id: String,
     pub subagent: Option<Arc<SubagentRunner>>,
+    pub validators: ValidatorCache,
 }
 
 /// Start a turn, streaming what it produces.
@@ -93,6 +98,7 @@ pub(crate) fn start(input: TurnInput) -> AgentEventStream {
         model_key,
         base_id,
         subagent,
+        validators,
     } = input;
 
     let jobs = services.jobs.clone();
@@ -127,6 +133,7 @@ pub(crate) fn start(input: TurnInput) -> AgentEventStream {
     let runner = Arc::new(Runner {
         outcome,
         active_tools,
+        cached_header: std::sync::Mutex::new(None),
         questions: options.questions.clone(),
         steps: options.execution.steps,
         model_steps: std::sync::atomic::AtomicU32::new(0),
@@ -134,7 +141,7 @@ pub(crate) fn start(input: TurnInput) -> AgentEventStream {
         tools,
         tool_index,
         specs,
-        validators: std::sync::Mutex::new(std::collections::HashMap::new()),
+        validators,
         approver: Arc::clone(&options.approver),
         cwd: options.cwd.clone(),
         temp_dir: options.temp_dir.clone(),
@@ -181,10 +188,9 @@ struct Runner {
     tools: Vec<Arc<dyn Tool>>,
     tool_index: std::collections::HashMap<String, Arc<dyn Tool>>,
     specs: Vec<ToolSpec>,
-    validators: std::sync::Mutex<
-        std::collections::HashMap<String, Result<Arc<jsonschema::Validator>, String>>,
-    >,
+    validators: ValidatorCache,
     active_tools: std::sync::Mutex<std::collections::BTreeSet<String>>,
+    cached_header: std::sync::Mutex<Option<crate::context::projection::Header>>,
     approver: Arc<dyn Approver>,
     cwd: PathBuf,
     temp_dir: PathBuf,
@@ -374,6 +380,14 @@ impl Runner {
     }
 
     fn request_header(&self) -> crate::context::projection::Header {
+        if let Some(cached) = self
+            .cached_header
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+        {
+            return cached.clone();
+        }
         let mut header = crate::context::projection::Header::new(
             &self.model_key,
             &self.system,
@@ -382,6 +396,10 @@ impl Runner {
         if !self.base_id.is_empty() {
             header.base_id.clone_from(&self.base_id);
         }
+        *self
+            .cached_header
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = Some(header.clone());
         header
     }
 
@@ -542,11 +560,35 @@ impl Runner {
                 .collect();
             {
                 let mut active = self.active_tools.lock().unwrap_or_else(|p| p.into_inner());
-                active.retain(|name| !name.starts_with("mcp_"));
                 for spec in &found {
                     active.insert(spec.name.clone());
                 }
+                // Keep previously discovered MCP tools up to the cap instead of
+                // wiping them on every subsequent search.
+                let mcp_names: Vec<String> = active
+                    .iter()
+                    .filter(|name| name.starts_with("mcp_"))
+                    .cloned()
+                    .collect();
+                if mcp_names.len() > 8 {
+                    let keep: std::collections::HashSet<&str> =
+                        found.iter().map(|spec| spec.name.as_str()).collect();
+                    let mut excess = mcp_names.len() - 8;
+                    for name in mcp_names {
+                        if excess == 0 {
+                            break;
+                        }
+                        if !keep.contains(name.as_str()) {
+                            active.remove(&name);
+                            excess -= 1;
+                        }
+                    }
+                }
             }
+            *self
+                .cached_header
+                .lock()
+                .unwrap_or_else(|p| p.into_inner()) = None;
             (
                 solaris_tools::ToolOutput::ok(
                     serde_json::json!({"tools":found,"available_next_round":true}).to_string(),
@@ -968,6 +1010,7 @@ mod tests {
                 model_key: "test".into(),
                 base_id: String::new(),
                 subagent: None,
+                validators: Default::default(),
             });
             let mut events = Vec::new();
             while let Some(event) = stream.next().await {
@@ -1459,6 +1502,7 @@ mod tests {
             model_key: "test".into(),
             base_id: String::new(),
             subagent: None,
+            validators: Default::default(),
         });
         // Read one round's worth, then walk away.
         while let Some(event) = stream.next().await {
@@ -2388,7 +2432,7 @@ mod tests {
             keep_recent_tokens: 1,
         };
         assert_eq!(
-            compact_now(&inner, &conversation, policy, &Cancel::new()).await,
+            compact_now(&inner, &conversation, policy, 0, &Cancel::new()).await,
             Some(5)
         );
         let seen = scripted.requests();
@@ -2424,7 +2468,7 @@ mod tests {
             keep_recent_tokens: 1,
         };
         assert_eq!(
-            compact_now(&inner, &conversation, policy, &Cancel::new()).await,
+            compact_now(&inner, &conversation, policy, 0, &Cancel::new()).await,
             None
         );
         assert_eq!(conversation.snapshot(), before);

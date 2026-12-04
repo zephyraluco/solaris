@@ -20,7 +20,7 @@ mod usage;
 mod wire;
 
 pub use client::{Backend, Endpoint, TurnPlan};
-pub use error::BackendError;
+pub use error::{BackendError, BackendErrorKind};
 pub use http::IDLE_TIMEOUT;
 pub use usage::Usage;
 pub use wire::Wire;

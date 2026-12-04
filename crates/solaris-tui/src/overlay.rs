@@ -84,6 +84,11 @@ impl OverlayOptions {
         self
     }
 
+    pub fn max_width(mut self, width: SizeValue) -> Self {
+        self.max_width = Some(width);
+        self
+    }
+
     pub fn max_height(mut self, height: SizeValue) -> Self {
         self.max_height = Some(height);
         self

@@ -44,7 +44,7 @@ pub(crate) async fn save_output(directory: &Path, bytes: &[u8]) -> io::Result<Pa
 pub(crate) struct OutputAccumulator {
     tail: VecDeque<u8>,
     total: u64,
-    artifact: Option<(PathBuf, tokio::fs::File)>,
+    artifact: Option<(PathBuf, tokio::io::BufWriter<tokio::fs::File>)>,
     directory: PathBuf,
 }
 
@@ -65,19 +65,26 @@ impl OutputAccumulator {
             ));
         }
         if self.artifact.is_none() && self.total + bytes.len() as u64 > MEMORY_LIMIT as u64 {
-            let (path, mut file) = create_output(&self.directory).await?;
-            file.write_all(self.tail.make_contiguous()).await?;
-            self.artifact = Some((path, file));
+            let (path, file) = create_output(&self.directory).await?;
+            let mut writer = tokio::io::BufWriter::with_capacity(64 * 1024, file);
+            writer.write_all(self.tail.make_contiguous()).await?;
+            self.artifact = Some((path, writer));
         }
-        if let Some((_, file)) = self.artifact.as_mut() {
-            file.write_all(bytes).await?;
+        if let Some((_, writer)) = self.artifact.as_mut() {
+            writer.write_all(bytes).await?;
         }
         self.total += bytes.len() as u64;
-        for byte in bytes {
-            self.tail.push_back(*byte);
-        }
-        while self.tail.len() > MEMORY_LIMIT {
-            self.tail.pop_front();
+        if bytes.len() >= MEMORY_LIMIT {
+            self.tail.clear();
+            self.tail
+                .extend(&bytes[bytes.len() - MEMORY_LIMIT..]);
+        } else {
+            self.tail.extend(bytes);
+            if let Some(excess) = self.tail.len().checked_sub(MEMORY_LIMIT)
+                && excess > 0
+            {
+                self.tail.drain(..excess);
+            }
         }
         Ok(())
     }

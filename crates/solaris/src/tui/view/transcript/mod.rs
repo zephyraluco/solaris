@@ -139,16 +139,28 @@ impl TranscriptView {
         spinner_frame: Option<u16>,
         welcome: &WelcomeData,
     ) -> &[Line<'static>] {
+        self.lines_with_optional_welcome(session, area, theme, spinner_frame, Some(welcome))
+    }
+
+    pub(crate) fn lines_with_optional_welcome(
+        &mut self,
+        session: &SessionState,
+        area: Rect,
+        theme: &Theme,
+        spinner_frame: Option<u16>,
+        welcome: Option<&WelcomeData>,
+    ) -> &[Line<'static>] {
         let spinner_key = spinner_frame.unwrap_or(u16::MAX);
         let empty = session.turns.is_empty();
+        // Spinner ticks update active rows in place below rather than
+        // invalidating the turn cache and cloning every `TurnKey`.
         let stale = !self.initialized
             || empty
             || self.cache_empty != empty
             || self.cache_width != area.width
             || self.cache_height != area.height
             || self.cache_version != session.version
-            || self.cache_theme != theme.name
-            || self.cache_spinner != spinner_key;
+            || self.cache_theme != theme.name;
 
         if stale {
             let full = !self.initialized
@@ -181,6 +193,14 @@ impl TranscriptView {
                 self.turn_ends[first - 1]
             };
             if empty {
+                let fallback;
+                let welcome = match welcome {
+                    Some(data) => data,
+                    None => {
+                        fallback = WelcomeData::default();
+                        &fallback
+                    }
+                };
                 self.lines = build_with_headers(
                     session,
                     area,
