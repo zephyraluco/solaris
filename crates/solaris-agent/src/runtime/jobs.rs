@@ -614,9 +614,7 @@ const MAX_DELIVERED_JOBS: usize = 128;
 fn prune_delivered_entries(entries: &mut HashMap<String, Entry>) {
     let mut delivered: Vec<(u64, String)> = entries
         .iter()
-        .filter(|(_, entry)| {
-            entry.delivered && entry.state.borrow().status != JobStatus::Running
-        })
+        .filter(|(_, entry)| entry.delivered && entry.state.borrow().status != JobStatus::Running)
         .map(|(id, entry)| {
             let info = entry.state.borrow();
             (info.finished_at.unwrap_or(info.started_at), id.clone())

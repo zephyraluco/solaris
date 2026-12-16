@@ -75,7 +75,8 @@ pub fn mask_secret(value: &str) -> String {
         .char_indices()
         .nth(masked)
         .map_or(value.len(), |(index, _)| index);
-    let mut out = String::with_capacity(masked * '\u{2022}'.len_utf8() + (value.len() - tail_start));
+    let mut out =
+        String::with_capacity(masked * '\u{2022}'.len_utf8() + (value.len() - tail_start));
     for _ in 0..masked {
         out.push('\u{2022}');
     }

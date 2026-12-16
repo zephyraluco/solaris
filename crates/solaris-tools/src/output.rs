@@ -76,8 +76,7 @@ impl OutputAccumulator {
         self.total += bytes.len() as u64;
         if bytes.len() >= MEMORY_LIMIT {
             self.tail.clear();
-            self.tail
-                .extend(&bytes[bytes.len() - MEMORY_LIMIT..]);
+            self.tail.extend(&bytes[bytes.len() - MEMORY_LIMIT..]);
         } else {
             self.tail.extend(bytes);
             if let Some(excess) = self.tail.len().checked_sub(MEMORY_LIMIT)

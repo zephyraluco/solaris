@@ -396,10 +396,7 @@ impl Runner {
         if !self.base_id.is_empty() {
             header.base_id.clone_from(&self.base_id);
         }
-        *self
-            .cached_header
-            .lock()
-            .unwrap_or_else(|p| p.into_inner()) = Some(header.clone());
+        *self.cached_header.lock().unwrap_or_else(|p| p.into_inner()) = Some(header.clone());
         header
     }
 
@@ -585,10 +582,7 @@ impl Runner {
                     }
                 }
             }
-            *self
-                .cached_header
-                .lock()
-                .unwrap_or_else(|p| p.into_inner()) = None;
+            *self.cached_header.lock().unwrap_or_else(|p| p.into_inner()) = None;
             (
                 solaris_tools::ToolOutput::ok(
                     serde_json::json!({"tools":found,"available_next_round":true}).to_string(),

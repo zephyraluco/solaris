@@ -76,6 +76,11 @@ pub const PROMPT_SLASH_COMMANDS: &[SlashCommandSpec] = &[
         args: "",
     },
     SlashCommandSpec {
+        name: "context",
+        description: "Inspect model context usage and messages",
+        args: "[full|system|<turn>]",
+    },
+    SlashCommandSpec {
         name: "queue",
         description: "Run a prompt after the turn in flight",
         args: "<prompt>",

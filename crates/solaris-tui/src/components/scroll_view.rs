@@ -295,7 +295,12 @@ mod tests {
         impl Component for CountingChild {
             fn render(&mut self, buf: &mut Buffer, area: Rect) {
                 let n = self.0.fetch_add(1, Ordering::SeqCst) + 1;
-                buf.set_string(area.x, area.y, format!("{n}"), ratatui::style::Style::default());
+                buf.set_string(
+                    area.x,
+                    area.y,
+                    format!("{n}"),
+                    ratatui::style::Style::default(),
+                );
             }
             fn desired_height(&mut self, _width: u16) -> Option<u16> {
                 Some(1)

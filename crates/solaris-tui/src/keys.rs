@@ -182,8 +182,7 @@ impl Keybindings {
         if code == KeyCode::Tab && modifiers == KeyModifiers::SHIFT {
             return !key.modifiers.intersects(relevant)
                 && (key.code == KeyCode::BackTab
-                    || (key.code == KeyCode::Tab
-                        && key.modifiers.contains(KeyModifiers::SHIFT)));
+                    || (key.code == KeyCode::Tab && key.modifiers.contains(KeyModifiers::SHIFT)));
         }
         let code_matches = match (code, key.code) {
             (KeyCode::Char(expected), KeyCode::Char(actual)) => {

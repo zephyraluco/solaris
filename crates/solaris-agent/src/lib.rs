@@ -9,6 +9,7 @@
 pub use storage::billing::{UsageKind, UsageTotals};
 
 pub use context::compaction::Compaction;
+pub use context::inspect::{ContextInspection, ContextMessage, ContextRole, ContextSource};
 pub use context::resources::{PromptContext, PromptFile, ResourcePaths, ResourceSnapshot};
 pub use context::skills::{Skill, SkillRoot, SkillSource, SkillWarning, Skills};
 pub use execution::DEFAULT_MAX_PARALLEL;

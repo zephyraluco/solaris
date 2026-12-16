@@ -62,8 +62,8 @@ use crate::tui::model::{ModelOutcome, ModelPicker};
 use crate::tui::state::ToolStep;
 use crate::tui::state::{NoticeKind, NotificationQueue, SessionState, Turn};
 use crate::tui::view::dialogs::{
-    ConfirmAction, ConfirmDialog, DialogMessage, HINT_SELECT, SelectDialog, TextDialog,
-    buddy_lines, help_lines, stats_lines,
+    ConfirmAction, ConfirmDialog, ContextViewMode, DialogMessage, HINT_SELECT, SelectDialog,
+    TextDialog, buddy_lines, context_lines, help_lines, stats_lines,
 };
 use crate::tui::view::transcript::SPINNER;
 #[cfg(test)]
@@ -2430,7 +2430,7 @@ mod tests {
         app.render(&mut buf, area);
         let footer = read_row(&buf, area.height - 1);
         assert!(
-            footer.contains("上下文") && footer.contains("0%"),
+            footer.contains("上下文") && footer.contains("0%") && !footer.contains("0.0%"),
             "unexpected empty context gauge: {footer:?}"
         );
         assert!(
@@ -2442,8 +2442,10 @@ mod tests {
             "gauge track should use surface background"
         );
 
-        // 50%, 75%, and 92% render the Gauge label and status colour (success / warning / error).
+        // Fractional percentages keep one decimal (0.5%, 12.3%), while whole percentages omit `.0`.
         for (tokens, expected_pct, expected_color) in [
+            (5, "0.5%", app.theme.success),
+            (123, "12.3%", app.theme.success),
             (500, "50%", app.theme.success),
             (750, "75%", app.theme.warning),
             (920, "92%", app.theme.error),
@@ -2487,7 +2489,7 @@ mod tests {
             x += (display_width(sym).max(1)) as u16;
         }
         assert!(
-            footer.contains("上下文") && footer.contains("0%"),
+            footer.contains("上下文") && footer.contains("0%") && !footer.contains("0.0%"),
             "expected fresh session footer to show 0%, got: {footer:?}"
         );
     }
@@ -4118,5 +4120,76 @@ mod tests {
         let style = app.selection.borrow().style();
         assert_eq!(style.fg, Some(Theme::light().selection_fg));
         assert_eq!(style.bg, Some(Theme::light().selection_bg));
+    }
+
+    #[tokio::test]
+    async fn context_command_opens_dialog_with_breakdown_system_prompt_and_turns() {
+        let mut app = App::new(app_options());
+        app.submit("explain the architecture".to_string());
+        for _ in 0..500 {
+            app.tick();
+            if !app.session.is_streaming() && !app.sessions.busy() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+
+        let render_top_overlay = |app: &mut App| -> String {
+            let (mut component, _opts) = app
+                .overlay_queue
+                .borrow_mut()
+                .pop()
+                .expect("overlay queued");
+            let area = Rect::new(0, 0, 90, 35);
+            let mut buf = Buffer::empty(area);
+            component.render(&mut buf, area);
+            (0..area.height)
+                .map(|y| {
+                    (0..area.width)
+                        .map(|x| buf[(x, y)].symbol())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+
+        // Default `/context` shows breakdown and Turn #1 preview.
+        app.submit("/context".to_string());
+        let overview = render_top_overlay(&mut app);
+        assert!(overview.contains("Context Window"), "{overview}");
+        assert!(overview.contains("System prompt"), "{overview}");
+        assert!(overview.contains("Turn #1"), "{overview}");
+        assert!(overview.contains("explain the architecture"), "{overview}");
+
+        // `/context system` shows the assembled system prompt.
+        app.submit("/context system".to_string());
+        let system = render_top_overlay(&mut app);
+        assert!(system.contains("System Prompt"), "{system}");
+        assert!(system.contains("You are solaris"), "{system}");
+
+        // `/context 1` shows the full messages for turn 1.
+        app.submit("/context 1".to_string());
+        let turn_one = render_top_overlay(&mut app);
+        assert!(turn_one.contains("Turn #1"), "{turn_one}");
+        assert!(turn_one.contains("explain the architecture"), "{turn_one}");
+        assert!(turn_one.contains("You said:"), "{turn_one}");
+
+        // Out-of-range turn warns without queuing an overlay.
+        app.submit("/context 9".to_string());
+        assert!(app.overlay_queue.borrow().is_empty());
+        assert!(
+            app.notifications
+                .current()
+                .is_some_and(|(kind, text)| kind == NoticeKind::Warning && text.contains("turn #9"))
+        );
+
+        // Invalid argument reports an error without queuing an overlay.
+        app.submit("/context nope".to_string());
+        assert!(app.overlay_queue.borrow().is_empty());
+        assert!(
+            app.notifications
+                .current()
+                .is_some_and(|(kind, text)| kind == NoticeKind::Error && text.contains("/context"))
+        );
     }
 }
