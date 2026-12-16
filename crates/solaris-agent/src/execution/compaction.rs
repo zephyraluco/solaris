@@ -185,7 +185,6 @@ pub(crate) async fn compact_now(
     if !config.enabled {
         return None;
     }
-    let outcome =
-        compact_memory(inner, cancel, conversation, config, fallback_window, false).await;
+    let outcome = compact_memory(inner, cancel, conversation, config, fallback_window, false).await;
     outcome.text.map(|_| outcome.dropped)
 }

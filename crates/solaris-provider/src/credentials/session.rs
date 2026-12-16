@@ -586,7 +586,10 @@ mod tests {
         one.expect("first coordinator");
         two.expect("second coordinator");
         assert_eq!(count.load(Ordering::SeqCst), 1);
-        assert_eq!(*first_calls.lock().expect("calls"), vec!["fresh-from-first"]);
+        assert_eq!(
+            *first_calls.lock().expect("calls"),
+            vec!["fresh-from-first"]
+        );
         assert_eq!(
             *second_calls.lock().expect("calls"),
             vec!["fresh-from-first"]

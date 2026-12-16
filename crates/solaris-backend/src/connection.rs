@@ -122,7 +122,10 @@ impl Backend {
         &self,
     ) -> Result<ModelAdapter<rig_core::operation::Completion>, BackendError> {
         let repairs = self.cached_repairs();
-        Ok(ModelAdapter::new("default", self.completion_model(&repairs)?))
+        Ok(ModelAdapter::new(
+            "default",
+            self.completion_model(&repairs)?,
+        ))
     }
     pub(crate) fn prepare_effect(&self, kind: EffectKind) -> Result<EffectKind, BackendError> {
         let EffectKind::Completion { request, stream } = kind else {
