@@ -289,6 +289,10 @@ impl SessionRuntime {
             .unwrap_or_else(|p| p.into_inner())
             .clone()
     }
+    /// Inspect the active model context window for `mode` (breakdown, system prompt, and messages).
+    pub fn inspect_context(&self, mode: crate::Mode) -> crate::ContextInspection {
+        self.view().inspect_context(mode)
+    }
     /// Subscribe before submitting commands. Lag requires resynchronizing from snapshot().
     pub fn subscribe(&self) -> tokio::sync::broadcast::Receiver<RuntimeEvent> {
         self.core.events.subscribe()

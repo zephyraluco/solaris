@@ -5,8 +5,10 @@
 //! product content builders from [`content`].
 
 pub mod content;
+pub mod context;
 
 pub use content::{KEY_HELP, buddy_lines, help_lines, stats_lines};
+pub use context::{ContextViewMode, context_lines};
 pub use solaris_tui::components::dialog::{
     ChromeLayout, DialogStyles, HINT_CONFIRM, HINT_SELECT, draw_chrome, draw_hint,
 };

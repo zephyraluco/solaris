@@ -78,7 +78,8 @@ impl Component for StatusBar {
         }
         prefix_facts.push(self.state.mode.label().to_string());
         let prefix = format!(" {} · 上下文 ", prefix_facts.join(" · "));
-        let suffix = format!(" {percent}% ");
+        let percent_label = format_percent(percent);
+        let suffix = format!(" {percent_label} ");
         let prefix_width = display_width(&prefix) as u16;
         let suffix_width = display_width(&suffix) as u16;
 
@@ -104,7 +105,7 @@ impl Component for StatusBar {
                 Style::default().fg(bar_color),
             );
         } else {
-            let fallback = format!("{prefix}{percent}% ");
+            let fallback = format!("{prefix}{percent_label} ");
             buf.set_string(
                 area.x,
                 area.y,
@@ -125,19 +126,28 @@ impl Component for StatusBar {
     }
 }
 
-fn context_metrics(context: ContextUsage, theme: &Theme) -> (f64, u32, ratatui::style::Color) {
+fn context_metrics(context: ContextUsage, theme: &Theme) -> (f64, f64, ratatui::style::Color) {
     let raw_ratio = if context.window == 0 {
         0.0
     } else {
         f64::from(context.tokens.unwrap_or(0)) / f64::from(context.window)
     };
-    let percent = (raw_ratio * 100.0).round().max(0.0) as u32;
-    let color = if percent >= 90 {
+    let percent = (raw_ratio * 100.0).max(0.0);
+    let color = if percent >= 90.0 {
         theme.error
-    } else if percent >= 70 {
+    } else if percent >= 70.0 {
         theme.warning
     } else {
         theme.success
     };
     (raw_ratio.clamp(0.0, 1.0), percent, color)
+}
+
+fn format_percent(percent: f64) -> String {
+    let tenths = (percent.max(0.0) * 10.0).round() as u64;
+    if tenths.is_multiple_of(10) {
+        format!("{}%", tenths / 10)
+    } else {
+        format!("{}.{}%", tenths / 10, tenths % 10)
+    }
 }

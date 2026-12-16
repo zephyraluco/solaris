@@ -139,6 +139,51 @@ impl App {
         );
     }
 
+    /// `/context [full|system|<turn>]` inspects the active model context window.
+    pub(super) fn open_context(&mut self, args: &str) {
+        let view = match ContextViewMode::parse(args) {
+            Ok(view) => view,
+            Err(error) => {
+                self.notifications.error(error);
+                return;
+            }
+        };
+
+        let inspection = self.sessions.agent.inspect_context(self.config.mode);
+        self.session.context = inspection.usage;
+
+        if let ContextViewMode::Turn(turn) = view {
+            let total_turns = inspection.turn_count();
+            if total_turns == 0 {
+                self.notifications.warning("no turns in active context yet");
+                return;
+            }
+            if turn > total_turns {
+                let plural = if total_turns == 1 { "" } else { "s" };
+                self.notifications.warning(format!(
+                    "turn #{turn} not found — active context has {total_turns} turn{plural}"
+                ));
+                return;
+            }
+        }
+
+        let theme = self.theme.clone();
+        let title = view.title();
+        let dialog = TextDialog::reflowable(
+            title,
+            "↑↓ / PgUp PgDn scroll · /context full | system | <turn> · esc closes",
+            &self.theme,
+            move |width| context_lines(&inspection, view, width, &theme),
+            self.dialog_tx.clone(),
+        );
+        self.push_overlay(
+            Box::new(dialog),
+            OverlayOptions::centered()
+                .width(SizeValue::Percent(84))
+                .max_height(SizeValue::Percent(88)),
+        );
+    }
+
     /// `/buddy` shows the companion; `/buddy name <name>` names it.
     pub(super) fn open_buddy(&mut self, args: &str) {
         if let Some(name) = args.strip_prefix("name") {

@@ -525,6 +525,40 @@ impl Agent {
         })
     }
 
+    /// Inspect the active model context window (token breakdown, system prompt,
+    /// and retained conversation messages) for `mode`.
+    pub fn inspect_context(&self, mode: Mode) -> crate::ContextInspection {
+        let usage = self.context_usage(mode);
+        let cached = self
+            .prompts
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(mode.index())
+            .cloned();
+        let resources = self
+            .resources
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        let native = self.conversation.native().ok();
+        let (system_prompt, header) = match cached {
+            Some(prompt) => (prompt.text, prompt.header),
+            None => (
+                String::new(),
+                crate::context::projection::Header::new(&self.model_key(mode), "", &[]),
+            ),
+        };
+        crate::context::inspect::inspect_context(
+            self.choice.model.clone(),
+            mode,
+            usage,
+            system_prompt,
+            &header,
+            &resources,
+            native.as_ref(),
+        )
+    }
+
     pub fn usage_totals(&self) -> Option<crate::UsageTotals> {
         self.conversation.usage_totals()
     }
