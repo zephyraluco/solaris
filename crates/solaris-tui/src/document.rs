@@ -28,7 +28,7 @@ struct Glyph {
 }
 
 /// Shared immutable layout. Rebuild on content/layout changes, not every frame.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct TextDocument {
     rows: Vec<Arc<DocumentRow>>,
     row_parts: Vec<(u64, usize)>,
@@ -110,42 +110,52 @@ impl PartIndex {
 
 impl TextDocument {
     pub fn new(rows: Vec<DocumentRow>) -> Self {
-        Self::default().rebuild(0, rows)
+        let mut document = Self::default();
+        document.replace_suffix(0, rows);
+        document
     }
 
-    /// Keep the immutable prefix and its part indexes; only index changed parts.
-    /// Old documents remain usable by selections held across a streaming update.
+    /// Build a separate snapshot when the previous layout must remain readable.
     pub fn with_suffix(&self, from: usize, suffix: Vec<DocumentRow>) -> Self {
+        let mut next = if from == 0 {
+            Self::default()
+        } else {
+            self.clone()
+        };
+        next.replace_suffix(from, suffix);
+        next
+    }
+
+    /// Update an exclusively owned document without copying unchanged rows or indexes.
+    pub fn replace_suffix(&mut self, from: usize, suffix: Vec<DocumentRow>) {
         let keep = from.min(self.rows.len());
         if keep == 0 {
-            Self::new(suffix)
-        } else {
-            self.rebuild(keep, suffix)
+            self.parts.clear();
         }
-    }
-
-    fn rebuild(&self, keep: usize, suffix: Vec<DocumentRow>) -> Self {
-        let mut rows = Vec::with_capacity(keep + suffix.len());
-        rows.extend(self.rows[..keep].iter().cloned());
-        rows.extend(suffix.into_iter().map(Arc::new));
-
-        let mut row_parts = Vec::with_capacity(rows.len());
-        row_parts.extend_from_slice(&self.row_parts[..keep]);
-
+        let Self {
+            rows,
+            row_parts,
+            parts,
+        } = self;
         // Removed and appended rows can both belong to a retained part.
         // Seed each affected part from its prefix exactly once.
-        let mut parts = self.parts.clone();
         let mut changes = HashMap::<u64, Vec<usize>>::new();
         let prefix = |part: &u64| {
-            let Some(old) = self.parts.get(part) else {
+            let Some(old) = parts.get(part) else {
                 return Vec::new();
             };
             let end = old.global_rows.partition_point(|&row| row < keep);
             old.global_rows[..end].to_vec()
         };
-        for line in &self.rows[keep..] {
-            changes.entry(line.part).or_insert_with_key(prefix);
+        if keep > 0 {
+            for line in &rows[keep..] {
+                changes.entry(line.part).or_insert_with_key(prefix);
+            }
         }
+        rows.truncate(keep);
+        row_parts.truncate(keep);
+        rows.extend(suffix.into_iter().map(Arc::new));
+        row_parts.reserve(rows.len() - keep);
         for (row, line) in rows.iter().enumerate().skip(keep) {
             let list = changes.entry(line.part).or_insert_with_key(prefix);
             row_parts.push((line.part, list.len()));
@@ -156,7 +166,7 @@ impl TextDocument {
                 parts.remove(&part);
                 continue;
             }
-            let index = match self.parts.get(&part) {
+            let index = match parts.get(&part) {
                 Some(old)
                     if old.index.rows.len() == global_rows.len()
                         && old.index.rows.iter().zip(&global_rows).all(|(old, row)| {
@@ -170,12 +180,6 @@ impl TextDocument {
                 )),
             };
             parts.insert(part, Arc::new(PartPlacement { global_rows, index }));
-        }
-
-        Self {
-            rows,
-            row_parts,
-            parts,
         }
     }
 
@@ -346,6 +350,28 @@ mod tests {
                 assert_eq!(updated.locate(anchor), rebuilt.locate(anchor));
             }
         }
+    }
+
+    #[test]
+    fn repeated_suffix_replacement_preserves_snapshots_and_removes_stale_parts() {
+        let mut current = Arc::new(doc(&["first", "second"]));
+        let old = Arc::clone(&current);
+        let row = |part| DocumentRow {
+            part,
+            text: "中文".into(),
+        };
+        Arc::make_mut(&mut current).replace_suffix(1, vec![row(9)]);
+        assert_eq!(old.rows()[1].text, "second");
+        let removed = current.anchor(1, 0).unwrap();
+        let storage = current.rows().as_ptr();
+        Arc::make_mut(&mut current).replace_suffix(1, vec![row(7)]);
+        assert_eq!(current.rows().as_ptr(), storage);
+        assert_eq!(current.locate(removed), None);
+        let anchor = current.anchor(1, 1).unwrap();
+        assert_eq!(current.locate(anchor), Some((1, 0, 2)));
+        Arc::make_mut(&mut current).replace_suffix(0, vec![]);
+        assert!(current.parts.is_empty());
+        assert!(current.rows().is_empty());
     }
 
     #[test]

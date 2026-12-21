@@ -15,3 +15,7 @@ tui-markdown = { workspace = true }
 crossterm = { workspace = true }
 unicode-width = { workspace = true }
 unicode-segmentation = { workspace = true }
+
+[[bench]]
+name = "document_suffix"
+harness = false

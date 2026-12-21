@@ -58,39 +58,62 @@ struct TranscriptHeaders {
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct TurnKey {
-    revision: u64,
-    lengths: (usize, usize, usize, usize, usize),
-    complete: bool,
+    layout: TurnLayout,
     completion: Option<solaris_agent::TurnCompletion>,
-    thinking_expanded: bool,
-    compacted: usize,
     disclosures: Vec<(bool, bool)>,
 }
-impl From<&Turn> for TurnKey {
+
+#[derive(Debug, PartialEq, Eq)]
+struct TurnLayout {
+    revision: u64,
+    lengths: [usize; 5],
+    complete: bool,
+    thinking_expanded: bool,
+    compacted: usize,
+}
+
+impl From<&Turn> for TurnLayout {
     fn from(turn: &Turn) -> Self {
         Self {
             revision: turn.layout_revision,
-            lengths: (
+            lengths: [
                 turn.prompt.len(),
                 turn.reply.len(),
                 turn.thinking.len(),
                 turn.parts.len(),
                 turn.steps.len(),
-            ),
+            ],
             complete: turn.complete,
-            completion: turn.completion.clone(),
             thinking_expanded: turn.thinking_expanded,
             compacted: turn.compacted,
-            disclosures: turn
-                .steps
-                .iter()
-                .map(|step| {
-                    (
-                        step.disclosure.is_expanded(),
-                        step.detail_disclosure.is_expanded(),
-                    )
-                })
-                .collect(),
+        }
+    }
+}
+
+impl TurnKey {
+    fn disclosures(turn: &Turn) -> impl Iterator<Item = (bool, bool)> {
+        turn.steps.iter().map(|step| {
+            (
+                step.disclosure.is_expanded(),
+                step.detail_disclosure.is_expanded(),
+            )
+        })
+    }
+
+    // Compare borrowed state before allocating snapshots for the changed suffix.
+    fn matches(&self, turn: &Turn) -> bool {
+        self.layout == TurnLayout::from(turn)
+            && self.completion == turn.completion
+            && self.disclosures.iter().copied().eq(Self::disclosures(turn))
+    }
+}
+
+impl From<&Turn> for TurnKey {
+    fn from(turn: &Turn) -> Self {
+        Self {
+            layout: TurnLayout::from(turn),
+            completion: turn.completion.clone(),
+            disclosures: Self::disclosures(turn).collect(),
         }
     }
 }
@@ -168,13 +191,13 @@ impl TranscriptView {
                 || empty
                 || self.cache_width != area.width
                 || self.cache_theme != theme.name;
-            let keys: Vec<_> = session.turns.iter().map(TurnKey::from).collect();
             let first = if full {
                 0
             } else {
-                keys.iter()
-                    .zip(&self.turn_keys)
-                    .take_while(|(a, b)| a == b)
+                self.turn_keys
+                    .iter()
+                    .zip(&session.turns)
+                    .take_while(|(key, turn)| key.matches(turn))
                     .count()
             };
             if full {
@@ -186,7 +209,7 @@ impl TranscriptView {
                     .get(((part >> 32) as usize).saturating_sub(1))
                     .is_some_and(|turn| !turn.complete)
             });
-            let changed = full || first < keys.len() || first < self.turn_keys.len();
+            let changed = full || first < session.turns.len() || first < self.turn_keys.len();
             let changed_row = if full || first == 0 {
                 0
             } else {
@@ -211,11 +234,7 @@ impl TranscriptView {
                 );
                 self.turn_ends.clear();
             } else if changed {
-                let row = if first == 0 {
-                    0
-                } else {
-                    self.turn_ends[first - 1]
-                };
+                let row = changed_row;
                 self.lines.truncate(row);
                 self.headers.parts.truncate(row);
                 self.headers.tools.retain(|header| header.row < row);
@@ -245,26 +264,29 @@ impl TranscriptView {
                     }
                 }
             }
-            self.turn_keys = keys;
-            if changed || empty {
-                self.document = Arc::new(
-                    self.document.with_suffix(
-                        changed_row,
-                        self.lines
+            if changed {
+                self.turn_keys.truncate(first);
+                self.turn_keys
+                    .extend(session.turns[first..].iter().map(TurnKey::from));
+                let suffix = self
+                    .lines
+                    .iter()
+                    .enumerate()
+                    .skip(changed_row)
+                    .map(|(row, line)| DocumentRow {
+                        part: self.headers.parts.get(row).copied().unwrap_or(row as u64),
+                        text: line
+                            .spans
                             .iter()
-                            .enumerate()
-                            .skip(changed_row)
-                            .map(|(row, line)| DocumentRow {
-                                part: self.headers.parts.get(row).copied().unwrap_or(row as u64),
-                                text: line
-                                    .spans
-                                    .iter()
-                                    .map(|span| span.content.as_ref())
-                                    .collect(),
-                            })
+                            .map(|span| span.content.as_ref())
                             .collect(),
-                    ),
-                );
+                    })
+                    .collect();
+                if changed_row == 0 {
+                    self.document = Arc::new(TextDocument::new(suffix));
+                } else {
+                    Arc::make_mut(&mut self.document).replace_suffix(changed_row, suffix);
+                }
             }
             self.cache_width = area.width;
             self.cache_height = area.height;
