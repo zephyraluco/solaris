@@ -22,6 +22,7 @@ use std::{
 use tokio::sync::{Mutex, mpsc};
 
 use super::{input, questions};
+use crate::session_mcp::SessionMcp;
 
 pub(crate) struct Settings {
     pub store: Arc<SessionStore>,
@@ -47,7 +48,7 @@ pub(super) struct Server {
 }
 
 pub(super) struct Session {
-    _mcp: solaris_mcp::McpManager,
+    _mcp: SessionMcp,
     pub(super) runtime: SessionRuntime,
     config: Mutex<Config>,
     ask_mode: Arc<std::sync::atomic::AtomicBool>,
@@ -203,16 +204,9 @@ impl Server {
         let mut resources = settings.resources.clone();
         resources.cwd.clone_from(&cwd);
         let resources = resources.load().map_err(failure)?;
-        let mcp = solaris_mcp::McpManager::connect(mcp_config, &cwd).await;
+        let mcp = SessionMcp::connect(mcp_config, &cwd).await;
         let mut registry = settings.registry.clone();
-        for tool in mcp.tools() {
-            registry.add(Arc::clone(tool));
-        }
-        for status in &mcp.status {
-            if !status.connected {
-                eprintln!("MCP {}: {}", status.name, status.message);
-            }
-        }
+        mcp.register(&mut registry);
         let (approval_tx, approval_rx) = mpsc::unbounded_channel();
         let mut options =
             AgentOptions::in_directory(cwd).with_selection(settings.selection.clone());

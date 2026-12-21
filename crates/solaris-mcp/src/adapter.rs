@@ -12,12 +12,47 @@ const MAX_RESULT_BYTES: usize = 2 * 1024 * 1024;
 const MAX_TEXT_BYTES: usize = 50 * 1024;
 
 pub(crate) struct McpTool {
-    pub(crate) name: String,
-    pub(crate) remote: String,
-    pub(crate) description: String,
-    pub(crate) schema: Value,
-    pub(crate) service: Arc<RunningService<RoleClient, ()>>,
-    pub(crate) read_only: bool,
+    name: String,
+    remote: String,
+    description: String,
+    schema: Value,
+    service: Arc<RunningService<RoleClient, ()>>,
+    read_only: bool,
+}
+
+impl McpTool {
+    pub(crate) fn from_remote(
+        server: &str,
+        tool: rmcp::model::Tool,
+        trusted_read_only: &std::collections::BTreeSet<String>,
+        service: &Arc<RunningService<RoleClient, ()>>,
+    ) -> Option<Self> {
+        if !crate::config::valid_name(&tool.name) {
+            return None;
+        }
+        // Remote annotations cannot grant permission to bypass approval.
+        let read_only = trusted_read_only.contains(tool.name.as_ref());
+        let mut description = tool.description.unwrap_or_default().into_owned();
+        if description.len() > 4096 {
+            description.truncate(description.floor_char_boundary(4096));
+            description.push('…');
+        }
+        let mut schema = Arc::unwrap_or_clone(tool.input_schema);
+        schema
+            .entry("type")
+            .or_insert_with(|| Value::String("object".into()));
+        schema
+            .entry("properties")
+            .or_insert_with(|| Value::Object(serde_json::Map::new()));
+        Some(Self {
+            name: format!("mcp__{server}__{}", tool.name),
+            remote: tool.name.into_owned(),
+            description,
+            schema: Value::Object(schema),
+            service: Arc::clone(service),
+            read_only,
+        })
+    }
 }
 
 #[async_trait]
