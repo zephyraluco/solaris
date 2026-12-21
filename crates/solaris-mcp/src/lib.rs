@@ -3,7 +3,7 @@ mod adapter;
 mod config;
 mod transport;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -73,34 +73,46 @@ impl McpManager {
         )
         .await;
 
+        Self::from_outcomes(outcomes)
+    }
+
+    fn from_outcomes(outcomes: Vec<ServerOutcome>) -> Self {
+        // Distinct server/tool pairs can produce the same public name when
+        // either contains "__". Never let registration order choose a winner.
+        let mut seen = HashSet::new();
+        let mut ambiguous = HashSet::new();
+        for tool in outcomes.iter().flat_map(|outcome| &outcome.tools) {
+            if !seen.insert(tool.name()) {
+                ambiguous.insert(tool.name().to_owned());
+            }
+        }
         let mut manager = Self {
             services: Vec::new(),
             status: Vec::with_capacity(outcomes.len()),
             tools: Vec::new(),
         };
-        for outcome in outcomes {
-            manager.record(outcome);
+        for mut outcome in outcomes {
+            if !ambiguous.is_empty() {
+                let before = outcome.tools.len();
+                outcome
+                    .tools
+                    .retain(|tool| !ambiguous.contains(tool.name()));
+                let skipped = before - outcome.tools.len();
+                if skipped > 0 {
+                    outcome.status.tools = outcome.tools.len();
+                    outcome
+                        .status
+                        .message
+                        .push_str(&format!(" ({skipped} ambiguous tool name(s) skipped)"));
+                }
+            }
+            manager.status.push(outcome.status);
+            if let Some(service) = outcome.service {
+                manager.services.push(service);
+            }
+            manager.tools.extend(outcome.tools);
         }
         manager
-    }
-
-    #[cfg(test)]
-    async fn discover(
-        &mut self,
-        name: String,
-        service: Arc<RunningService<RoleClient, ()>>,
-        trusted_read_only: BTreeSet<String>,
-    ) {
-        let outcome = discover_server(name, service, trusted_read_only).await;
-        self.record(outcome);
-    }
-
-    fn record(&mut self, outcome: ServerOutcome) {
-        self.status.push(outcome.status);
-        if let Some(service) = outcome.service {
-            self.services.push(service);
-        }
-        self.tools.extend(outcome.tools);
     }
 }
 
@@ -359,14 +371,9 @@ mod tests {
     #[tokio::test]
     async fn application_registers_discovered_tools_and_keeps_connections_alive() {
         let (service, server) = fixture().await;
-        let mut manager = McpManager {
-            services: Vec::new(),
-            status: Vec::new(),
-            tools: Vec::new(),
-        };
-        manager
-            .discover("fixture".into(), service, BTreeSet::from(["echo".into()]))
-            .await;
+        let outcome =
+            discover_server("fixture".into(), service, BTreeSet::from(["echo".into()])).await;
+        let manager = McpManager::from_outcomes(vec![outcome]);
         assert!(manager.status[0].connected);
         // One remote tool, three resource operations and two prompt operations.
         assert_eq!(manager.status[0].tools, 6);
@@ -395,6 +402,43 @@ mod tests {
             .await;
         assert!(!output.is_error, "{}", output.text);
         assert_eq!(output.text, "still connected");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn ambiguous_tools_are_excluded_without_losing_other_adapters() {
+        let (service, server) = fixture().await;
+        let mut first = discover_server("a".into(), Arc::clone(&service), BTreeSet::new()).await;
+        let second = discover_server("a__b".into(), Arc::clone(&service), BTreeSet::new()).await;
+        let mut remote = discover_tools(&service).await.unwrap().remove(0);
+        remote.name = "b__echo".into();
+        let collision = McpTool::from_remote("a", remote, &BTreeSet::new(), &service).unwrap();
+        first.tools.push(Arc::new(collision));
+        first.status.tools = first.tools.len();
+        let mut manager = McpManager::from_outcomes(vec![first, second]);
+        assert_eq!(manager.status[0].tools, 6);
+        assert_eq!(manager.status[1].tools, 5);
+        assert!(
+            manager
+                .status
+                .iter()
+                .all(|status| status.message.contains("ambiguous"))
+        );
+        assert!(
+            manager
+                .tools()
+                .iter()
+                .all(|tool| tool.name() != "mcp__a__b__echo")
+        );
+        assert!(
+            manager
+                .tools()
+                .iter()
+                .any(|tool| tool.name() == "mcp__a__echo")
+        );
+        manager.shutdown();
+        assert!(manager.tools().is_empty());
+        assert!(service.is_closed());
         server.abort();
     }
 

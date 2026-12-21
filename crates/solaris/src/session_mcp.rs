@@ -17,9 +17,20 @@ impl SessionMcp {
 
     pub fn register(&self, registry: &mut ToolRegistry) {
         for tool in self.0.tools() {
+            if registry.get(tool.name()).is_some() {
+                eprintln!(
+                    "MCP tool {} conflicts with a registered tool, skipping",
+                    tool.name()
+                );
+                continue;
+            }
             registry.add(Arc::clone(tool));
         }
-        for server in self.status().iter().filter(|server| !server.connected) {
+        for server in self
+            .status()
+            .iter()
+            .filter(|server| !server.connected || server.message != "connected")
+        {
             eprintln!("MCP {}: {}", server.name, server.message);
         }
     }
