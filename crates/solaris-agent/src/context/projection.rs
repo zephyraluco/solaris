@@ -51,7 +51,7 @@ fn estimate_messages(messages: &[Arc<Message>]) -> u64 {
         .fold(0, u64::saturating_add)
 }
 
-fn whole_tokens(header: &Header, history: &Conversation) -> u64 {
+fn header_tokens(header: &Header) -> u64 {
     let counter = rig_memory::HeuristicTokenCounter::default();
     let prompt = if header.system.is_empty() {
         0
@@ -63,8 +63,39 @@ fn whole_tokens(header: &Header, history: &Conversation) -> u64 {
         .iter()
         .map(|tool| counter.count_tool(tool))
         .fold(0, usize::saturating_add);
-    let messages = estimate_messages(history.messages());
-    (prompt.saturating_add(tools) as u64).saturating_add(messages)
+    prompt.saturating_add(tools) as u64
+}
+
+// A projection only grows between resets. Reuse the estimate for the same
+// range start, counting only newly appended messages on the next refresh.
+#[derive(Default)]
+struct Estimate {
+    start: usize,
+    end: usize,
+    tokens: u64,
+}
+
+impl Estimate {
+    fn count(&mut self, history: &[Arc<Message>], start: usize) -> u64 {
+        if self.start != start {
+            *self = Self {
+                start,
+                end: start,
+                tokens: 0,
+            };
+        }
+        self.tokens = self
+            .tokens
+            .saturating_add(estimate_messages(&history[self.end..]));
+        self.end = history.len();
+        self.tokens
+    }
+}
+
+struct Request {
+    header: String,
+    len: usize,
+    pending: Option<rig_core::completion::Usage>,
 }
 
 #[derive(Default)]
@@ -72,10 +103,8 @@ pub(crate) struct Projection {
     history: Conversation,
     initialized: bool,
     anchor: Option<rig_memory::Anchor>,
-    sent: bool,
-    sent_len: usize,
-    sent_header: String,
-    pending: Option<rig_core::completion::Usage>,
+    request: Option<Request>,
+    estimate: Estimate,
 }
 impl Projection {
     pub fn initialized(&self) -> bool {
@@ -94,24 +123,19 @@ impl Projection {
             *self = Self::default();
         }
         self.initialized = true;
-        self.history.extend(
-            messages
-                .iter()
-                .skip(self.history.messages().len())
-                .cloned()
-                .collect::<Vec<_>>(),
-        );
-        if let Some(usage) = self.pending.take() {
+        self.history
+            .extend(messages.iter().skip(self.history.messages().len()).cloned());
+        if let Some(request) = &mut self.request
+            && let Some(usage) = request.pending.take()
+        {
             let through = if matches!(
-                self.history
-                    .messages()
-                    .get(self.sent_len)
-                    .map(AsRef::as_ref),
+                self.history.messages().get(request.len).map(AsRef::as_ref),
                 Some(Message::Assistant(_))
             ) {
-                self.history.id(self.sent_len)
+                self.history.id(request.len)
             } else {
-                self.sent_len
+                request
+                    .len
                     .checked_sub(1)
                     .and_then(|at| self.history.id(at))
             };
@@ -119,12 +143,11 @@ impl Projection {
         }
     }
     pub fn observe(&mut self, usage: Usage) {
-        if usage.estimated || !self.sent {
+        let Some(request) = self.request.as_mut().filter(|_| !usage.estimated) else {
             self.anchor = None;
-            self.pending = None;
-            self.sent = false;
+            self.request = None;
             return;
-        }
+        };
         let mut measured = rig_core::completion::Usage::new();
         measured.input_tokens = Some(
             u64::from(usage.input_tokens)
@@ -134,7 +157,7 @@ impl Projection {
         measured.output_tokens = Some(u64::from(usage.output_tokens));
         measured.cached_input_tokens = Some(u64::from(usage.cache_read_tokens));
         measured.cache_creation_input_tokens = Some(u64::from(usage.cache_write_tokens));
-        self.pending = Some(measured);
+        request.pending = Some(measured);
     }
     pub fn context(&mut self, header: &Header, sent: bool) -> ContextUsage {
         if !sent && self.history.messages().is_empty() {
@@ -144,37 +167,36 @@ impl Projection {
                 estimated: false,
             };
         }
-        let anchored_at = self
-            .anchor
+        let history = self.history.messages();
+        let measured = self
+            .request
             .as_ref()
-            .and_then(|anchor| self.history.index_of(anchor.through))
-            .filter(|&at| {
-                self.sent
-                    && self.sent_header == header.request_id
-                    && (at == self.sent_len || at + 1 == self.sent_len)
+            .filter(|request| request.header == header.request_id)
+            .and_then(|request| {
+                let anchor = self.anchor.as_ref()?;
+                let at = self.history.index_of(anchor.through)?;
+                if at != request.len && at + 1 != request.len {
+                    return None;
+                }
+                Some((anchor.usage.context_tokens()?, at + 1))
             });
-        let tokens = anchored_at
-            .and_then(|at| {
-                let reported = self.anchor.as_ref()?.usage.context_tokens()?;
-                let after = self.history.messages().get(at + 1..).unwrap_or_default();
-                Some(reported.saturating_add(estimate_messages(after)))
-            })
-            .unwrap_or_else(|| whole_tokens(header, &self.history));
-        let anchored = anchored_at.is_some();
-        let tail = self
-            .anchor
-            .as_ref()
-            .and_then(|anchor| self.history.index_of(anchor.through))
-            .is_some_and(|at| at + 1 < self.history.messages().len());
+        let (base, start) = measured.unwrap_or_else(|| (header_tokens(header), 0));
+        let tokens = base.saturating_add(self.estimate.count(history, start));
         if sent {
-            self.sent = true;
-            self.sent_len = self.history.messages().len();
-            self.sent_header.clone_from(&header.request_id);
+            // Never relabel an old measurement with a newly sent request's header.
+            if measured.is_none() {
+                self.anchor = None;
+            }
+            self.request = Some(Request {
+                header: header.request_id.clone(),
+                len: history.len(),
+                pending: None,
+            });
         }
         ContextUsage {
             tokens: Some(u32::try_from(tokens).unwrap_or(u32::MAX)),
             window: 0,
-            estimated: !anchored || tail,
+            estimated: measured.is_none() || start < history.len(),
         }
     }
 }
@@ -236,6 +258,47 @@ mod tests {
         let context = projection.context(&header, false);
         assert!(context.estimated && context.tokens.unwrap() < 1000);
     }
+    #[test]
+    fn sending_a_changed_request_cannot_relabel_an_old_measurement() {
+        let first = Header::new("model", "first", &[]);
+        let next = Header::new("model", "next", &[]);
+        let mut projection = Projection::default();
+        let history = messages("question");
+        projection.sync(&history);
+        projection.context(&first, true);
+        projection.observe(Usage::new(10000, 20));
+        projection.sync(&history);
+        assert!(!projection.context(&first, false).estimated);
+        let estimate = projection.context(&next, true);
+        assert!(estimate.estimated);
+        assert_eq!(projection.context(&next, false), estimate);
+    }
+
+    #[test]
+    fn incremental_estimates_match_fresh_views_after_edits_and_rollbacks() {
+        let header = Header::new("model", "system", &[]);
+        let mut projection = Projection::default();
+        let mut history = messages("start");
+        for i in 0..16 {
+            history.push(Arc::new(Message::user("more ".repeat(i + 1))));
+            projection.sync(&history);
+            assert_eq!(
+                projection.context(&header, false).tokens,
+                Some((header_tokens(&header) + estimate_messages(&history)) as u32)
+            );
+        }
+        history[1] = Arc::new(Message::user("replacement ".repeat(100)));
+        for len in [history.len(), 3, 1] {
+            projection.sync(&history[..len]);
+            let mut fresh = Projection::default();
+            fresh.sync(&history[..len]);
+            assert_eq!(
+                projection.context(&header, false),
+                fresh.context(&header, false)
+            );
+        }
+    }
+
     #[test]
     fn restored_views_estimate_instead_of_reusing_process_local_anchors() {
         let header = Header::new("model", "system", &[]);

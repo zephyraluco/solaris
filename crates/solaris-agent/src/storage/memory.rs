@@ -179,8 +179,7 @@ impl Conversation {
             return Err("SDK phase history does not extend its saved conversation".into());
         }
         rig_core::conversation::pairing::validate(&history).map_err(|error| error.to_string())?;
-        let suffix = history.into_iter().skip(prefix.len()).collect::<Vec<_>>();
-        base.extend(suffix);
+        base.extend(history.into_iter().skip(prefix.len()));
         let result = rig_memory::save(&self.storage(), "conversation", base)
             .map_err(|error| error.to_string());
         if result.is_ok() {
