@@ -106,13 +106,7 @@ impl Tool for EditTool {
 
         self.queue
             .with_lock(&lock_path, || async {
-                let read_path = absolute.clone();
-                let raw = match tokio::task::spawn_blocking(move || {
-                    crate::changes::read_optional(&read_path)
-                })
-                .await
-                .unwrap_or_else(|error| Err(std::io::Error::other(error)))
-                {
+                let raw = match super::mutation::read_before_change(&absolute).await {
                     Ok(Some(raw)) => raw,
                     Ok(None) => {
                         return ToolOutput::error(format!("could not read {path}: file not found"));
@@ -147,27 +141,15 @@ impl Tool for EditTool {
                 }
 
                 let final_text = format!("{bom}{}", restore_line_endings(&updated, ending));
-                let target = absolute.clone();
-                let context = ctx.clone();
-                match tokio::task::spawn_blocking(move || {
-                    crate::changes::commit(
-                        &target,
-                        Some(text.as_bytes()),
-                        final_text.as_bytes(),
-                        &context,
-                    )
-                })
+                super::mutation::commit_change(
+                    absolute,
+                    Some(text.into_bytes()),
+                    final_text,
+                    ctx,
+                    &path,
+                    || format!("Replaced {edit_count} block(s) in {path}."),
+                )
                 .await
-                .unwrap_or_else(|error| Err(std::io::Error::other(error)))
-                {
-                    Ok(metadata) => {
-                        let mut output =
-                            ToolOutput::ok(format!("Replaced {edit_count} block(s) in {path}."));
-                        output.metadata = Box::new(metadata);
-                        output
-                    }
-                    Err(error) => ToolOutput::error(format!("could not write {path}: {error}")),
-                }
             })
             .await
     }

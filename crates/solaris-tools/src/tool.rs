@@ -12,44 +12,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use async_trait::async_trait;
 use serde_json::Value;
 
-/// What running a tool produced.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ToolOutput {
-    /// Text handed back to the model.
-    ///
-    /// Anything the caller would want to know — that output was truncated, that
-    /// a write created directories — has to be in here, because the model is the
-    /// reader.
-    pub text: String,
-    /// Whether the tool failed. A failure is still a result: the turn goes on so
-    /// the model can react to it.
-    pub is_error: bool,
-    /// Structured display and execution data; never parsed from text.
-    pub metadata: Box<solaris_types::ToolMetadata>,
-}
-
-impl ToolOutput {
-    /// A successful run.
-    pub fn ok(text: impl Into<String>) -> Self {
-        Self {
-            text: text.into(),
-            is_error: false,
-            metadata: Box::default(),
-        }
-    }
-
-    /// A failed run, with the reason.
-    pub fn error(text: impl Into<String>) -> Self {
-        Self {
-            text: text.into(),
-            is_error: true,
-            metadata: Box::new(solaris_types::ToolMetadata {
-                status: solaris_types::ToolStatus::Failed,
-                ..Default::default()
-            }),
-        }
-    }
-}
+pub use solaris_types::ToolOutput;
 
 /// A handle a caller can flip to ask a running tool to stop.
 ///

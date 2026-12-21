@@ -5,12 +5,10 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use serde_json::{Value, json};
 
-use crate::path_utils;
+use super::search::{Results, Search, search_output};
 use crate::runner::CommandRunner;
-use crate::tool::{
-    Tool, ToolContext, ToolOutput, optional_count_arg, optional_string_arg, string_arg,
-};
-use crate::truncate::{Limits, head};
+use crate::tool::{Tool, ToolContext, ToolOutput};
+use crate::truncate::Limits;
 
 /// Most paths one search returns.
 const DEFAULT_LIMIT: usize = 1000;
@@ -81,41 +79,26 @@ impl Tool for FindTool {
     }
 
     async fn run(&self, input: Value, ctx: &ToolContext) -> ToolOutput {
-        let pattern = match string_arg(&input, "pattern") {
-            Ok(pattern) => pattern,
-            Err(error) => return error,
-        };
-        let search_path = match optional_string_arg(&input, "path") {
-            Ok(path) => path.unwrap_or_else(|| ".".to_string()),
-            Err(error) => return error,
-        };
-        let limit = match optional_count_arg(&input, "limit") {
-            Ok(limit) => limit.unwrap_or(self.default_limit),
+        let Results {
+            pattern,
+            path: search_path,
+            limit,
+            output,
+        } = match Search::Paths
+            .execute(&input, self.default_limit, self.runner.as_ref(), ctx)
+            .await
+        {
+            Ok(results) => results,
             Err(error) => return error,
         };
 
-        let absolute = path_utils::resolve(&ctx.cwd, &search_path);
-        if !path_utils::exists(&absolute).await {
-            return ToolOutput::error(format!("{search_path} does not exist"));
-        }
-
-        let args = fd_args(&pattern, &search_path);
-        let output = match self.runner.run("fd", &args, ctx).await {
-            Ok(output) => output,
-            Err(error) => return ToolOutput::error(error),
-        };
-        if !output.succeeded() {
-            return ToolOutput::error(format!("fd failed: {}", output.failure_message()));
-        }
-
-        let mut paths: Vec<String> = output
+        let mut paths: Vec<&str> = output
             .stdout
             .lines()
             .map(str::trim)
             .filter(|line| !line.is_empty())
-            .map(str::to_string)
             .collect();
-        paths.sort_by_key(|path| path.to_lowercase());
+        paths.sort_by_cached_key(|path| path.to_lowercase());
 
         if paths.is_empty() {
             if output.truncated {
@@ -126,55 +109,15 @@ impl Tool for FindTool {
             return ToolOutput::ok(format!("no paths match `{pattern}` in {search_path}"));
         }
 
-        let mut notices = Vec::new();
-        if paths.len() > limit {
-            notices.push(format!("stopped at {limit} paths; raise `limit` for more"));
-            paths.truncate(limit);
-        }
-        if output.truncated {
-            notices.push(
-                "search output truncated at the 2 MiB capture limit; narrow the query".to_string(),
-            );
-        }
-
-        let listing = paths.join("\n");
-        let truncation = head(&listing, self.limits);
-        if let Some(notice) = truncation.notice(self.limits) {
-            notices.push(notice);
-        }
-
-        let mut text = truncation.content;
-        if !notices.is_empty() {
-            text.push_str(&format!("\n\n[{}]", notices.join(". ")));
-        }
-        ToolOutput::ok(text)
+        let capped = paths.len() > limit;
+        paths.truncate(limit);
+        search_output(
+            &paths.join("\n"),
+            self.limits,
+            capped.then(|| format!("stopped at {limit} paths; raise `limit` for more")),
+            output.truncated,
+        )
     }
-}
-
-/// The fd invocation for one search.
-///
-/// `--no-require-git` is always passed so a `.gitignore` is honoured in a plain
-/// directory too: a person who wrote one there meant it.
-fn fd_args(pattern: &str, search_path: &str) -> Vec<String> {
-    let mut args = vec![
-        "--color=never".to_string(),
-        "--hidden".to_string(),
-        "--exclude".to_string(),
-        ".git".to_string(),
-        "--no-require-git".to_string(),
-        "--glob".to_string(),
-    ];
-    // fd matches a glob against the file name unless told to consider the whole
-    // path, which is what a pattern containing a path separator is asking for.
-    if pattern.contains('/') || pattern.contains('\\') {
-        args.push("--full-path".to_string());
-    }
-    // `--` so a pattern or path that starts with `-` is never parsed as a flag
-    // (for example, `fd --exec=...`).
-    args.push("--".to_string());
-    args.push(pattern.to_string());
-    args.push(search_path.to_string());
-    args
 }
 
 #[cfg(test)]
@@ -182,6 +125,7 @@ mod tests {
     use super::*;
     use crate::runner::CommandOutput;
     use crate::runner::tests::StubRunner;
+    use crate::tools::search::fd_args;
     use crate::tools::test_dir;
     use std::path::Path;
 

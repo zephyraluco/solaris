@@ -652,12 +652,7 @@ impl Runner {
             )
         };
 
-        let mut result = if output.is_error {
-            ToolResult::error(call, output.text)
-        } else {
-            ToolResult::ok(call, output.text)
-        };
-        result.metadata = output.metadata;
+        let result = output.into_result(call);
         CallOutcome { result, totals }
     }
 

@@ -56,6 +56,56 @@ impl ToolCall {
     }
 }
 
+/// What running a tool produced.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolOutput {
+    /// Text handed back to the model.
+    ///
+    /// Anything the caller would want to know — that output was truncated, that
+    /// a write created directories — has to be in here, because the model is the
+    /// reader.
+    pub text: String,
+    /// Whether the tool failed. A failure is still a result: the turn goes on so
+    /// the model can react to it.
+    pub is_error: bool,
+    /// Structured display and execution data; never parsed from text.
+    pub metadata: Box<crate::ToolMetadata>,
+}
+
+impl ToolOutput {
+    /// A successful run.
+    pub fn ok(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            is_error: false,
+            metadata: Box::default(),
+        }
+    }
+
+    /// A failed run, with the reason.
+    pub fn error(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            is_error: true,
+            metadata: Box::new(crate::ToolMetadata {
+                status: crate::ToolStatus::Failed,
+                ..Default::default()
+            }),
+        }
+    }
+
+    /// Attach call identity without rebuilding or losing execution metadata.
+    pub fn into_result(self, call: &ToolCall) -> ToolResult {
+        ToolResult {
+            id: call.id.clone(),
+            name: call.name.clone(),
+            output: self.text,
+            is_error: self.is_error,
+            metadata: self.metadata,
+        }
+    }
+}
+
 /// What running a [`ToolCall`] produced.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ToolResult {
@@ -78,27 +128,12 @@ pub struct ToolResult {
 impl ToolResult {
     /// A successful result.
     pub fn ok(call: &ToolCall, output: impl Into<String>) -> Self {
-        Self {
-            id: call.id.clone(),
-            name: call.name.clone(),
-            output: output.into(),
-            is_error: false,
-            metadata: Box::default(),
-        }
+        ToolOutput::ok(output).into_result(call)
     }
 
     /// A failed result.
     pub fn error(call: &ToolCall, output: impl Into<String>) -> Self {
-        Self {
-            id: call.id.clone(),
-            name: call.name.clone(),
-            output: output.into(),
-            is_error: true,
-            metadata: Box::new(crate::ToolMetadata {
-                status: crate::ToolStatus::Failed,
-                ..Default::default()
-            }),
-        }
+        ToolOutput::error(output).into_result(call)
     }
 }
 
@@ -119,6 +154,17 @@ mod tests {
     }
 
     #[test]
+    fn attaching_call_identity_preserves_specific_failure_metadata() {
+        let mut output = ToolOutput::error("timeout");
+        output.metadata.status = crate::ToolStatus::TimedOut;
+        output.metadata.details = json!({"seconds": 5});
+        let result = output.into_result(&ToolCall::new("1", "shell", json!({})));
+        assert!(result.is_error);
+        assert_eq!(result.metadata.status, crate::ToolStatus::TimedOut);
+        assert_eq!(result.metadata.details["seconds"], 5);
+    }
+
+    #[test]
     fn results_echo_the_call_they_answer() {
         let call = ToolCall::new("call-1", "read", json!({ "path": "a.txt" }));
 
@@ -126,9 +172,11 @@ mod tests {
         assert_eq!(ok.id, "call-1");
         assert_eq!(ok.name, "read");
         assert!(!ok.is_error);
+        assert_eq!(ok.metadata.status, crate::ToolStatus::Success);
 
         let failed = ToolResult::error(&call, "no such file");
         assert_eq!(failed.id, "call-1");
         assert!(failed.is_error);
+        assert_eq!(failed.metadata.status, crate::ToolStatus::Failed);
     }
 }

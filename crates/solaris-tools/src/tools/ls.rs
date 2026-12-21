@@ -104,7 +104,7 @@ impl Tool for LsTool {
             return ToolOutput::ok(format!("({path} is empty)"));
         }
 
-        names.sort_by_key(|name| name.to_lowercase());
+        names.sort_by_cached_key(|name| name.to_lowercase());
 
         let mut notices = Vec::new();
         if names.len() > limit {

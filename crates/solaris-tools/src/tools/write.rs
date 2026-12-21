@@ -99,13 +99,7 @@ impl Tool for WriteTool {
                     return ToolOutput::error("the write was cancelled before it started");
                 }
 
-                let read_path = absolute.clone();
-                let before = match tokio::task::spawn_blocking(move || {
-                    crate::changes::read_optional(&read_path)
-                })
-                .await
-                .unwrap_or_else(|error| Err(std::io::Error::other(error)))
-                {
+                let before = match super::mutation::read_before_change(&absolute).await {
                     Ok(bytes) => bytes,
                     Err(error) => {
                         return ToolOutput::error(format!("could not read {path}: {error}"));
@@ -116,21 +110,10 @@ impl Tool for WriteTool {
                 if ctx.is_cancelled() {
                     return ToolOutput::error("the write was cancelled before it was written");
                 }
-                let target = absolute.clone();
-                let context = ctx.clone();
-                match tokio::task::spawn_blocking(move || {
-                    crate::changes::commit(&target, before.as_deref(), content.as_bytes(), &context)
+                super::mutation::commit_change(absolute, before, content, ctx, &path, || {
+                    describe(&path, bytes, existed)
                 })
                 .await
-                .unwrap_or_else(|error| Err(std::io::Error::other(error)))
-                {
-                    Ok(metadata) => {
-                        let mut output = ToolOutput::ok(describe(&path, bytes, existed));
-                        output.metadata = Box::new(metadata);
-                        output
-                    }
-                    Err(error) => ToolOutput::error(format!("could not write {path}: {error}")),
-                }
             })
             .await
     }
