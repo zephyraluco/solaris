@@ -1,7 +1,7 @@
 //! Rendering and text-field layout helpers for [`ConnectFlow`].
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
-use ratatui::style::{Modifier, Style};
+use ratatui::style::Modifier;
 use ratatui::text::{Line, Span};
 use solaris_provider::mask_secret;
 
@@ -10,13 +10,6 @@ use super::{ConnectFlow, ConnectStep, FOOTER_ROWS, RowMap};
 impl ConnectFlow {
     pub(super) fn title(&self) -> String {
         format!("Connect {}", self.provider_name)
-    }
-
-    fn question(&self) -> String {
-        match self.step {
-            ConnectStep::ApiKey => "Paste your API key:".to_string(),
-            _ => String::new(),
-        }
     }
 
     fn hint_line(&self) -> Line<'static> {
@@ -147,7 +140,10 @@ impl ConnectFlow {
             }
             ConnectStep::ApiKey => {
                 lines.push(Line::from(""));
-                lines.push(Line::from(Span::styled(self.question(), self.styles.text)));
+                lines.push(Line::from(Span::styled(
+                    "Paste your API key:",
+                    self.styles.text,
+                )));
                 lines.push(Line::from(""));
                 field_rows.push((lines.len(), 0));
                 lines.push(self.secret_line(&self.input, true));
@@ -156,7 +152,11 @@ impl ConnectFlow {
                 lines.push(Line::from(""));
                 lines.push(Line::from(Span::styled("Endpoint URL:", self.styles.text)));
                 field_rows.push((lines.len(), 0));
-                lines.push(self.plain_field_line(&self.input, self.field == 0));
+                lines.push(self.field_line(
+                    self.input.clone(),
+                    "https://your-openai-compatible-endpoint/v1",
+                    self.field == 0,
+                ));
                 lines.push(Line::from(""));
                 lines.push(Line::from(Span::styled(
                     "API key (optional):",
@@ -172,51 +172,19 @@ impl ConnectFlow {
         (lines, field_rows)
     }
 
-    /// A masked text field with a `_` cursor while it is active.
     fn secret_line(&self, value: &str, active: bool) -> Line<'static> {
-        let (text, style) = if value.is_empty() {
-            ("paste your API key here…".to_string(), self.styles.dim)
-        } else {
-            (
-                mask_secret(value),
-                if active {
-                    self.styles.text.add_modifier(Modifier::BOLD)
-                } else {
-                    self.styles.text
-                },
-            )
-        };
-        let mut spans = vec![
-            Span::styled("  ", Style::default()),
-            Span::styled(text, style),
-        ];
-        if active {
-            spans.push(Span::styled("_", self.styles.title));
-        }
-        Line::from(spans)
+        self.field_line(mask_secret(value), "paste your API key here…", active)
     }
 
-    /// An unmasked text field with a `_` cursor while it is active.
-    fn plain_field_line(&self, value: &str, active: bool) -> Line<'static> {
-        let (text, style) = if value.is_empty() {
-            (
-                "https://your-openai-compatible-endpoint/v1".to_string(),
-                self.styles.dim,
-            )
+    fn field_line(&self, text: String, placeholder: &'static str, active: bool) -> Line<'static> {
+        let field = if text.is_empty() {
+            Span::styled(placeholder, self.styles.dim)
+        } else if active {
+            Span::styled(text, self.styles.text.add_modifier(Modifier::BOLD))
         } else {
-            (
-                value.to_string(),
-                if active {
-                    self.styles.text.add_modifier(Modifier::BOLD)
-                } else {
-                    self.styles.text
-                },
-            )
+            Span::styled(text, self.styles.text)
         };
-        let mut spans = vec![
-            Span::styled("  ", Style::default()),
-            Span::styled(text, style),
-        ];
+        let mut spans = vec![Span::raw("  "), field];
         if active {
             spans.push(Span::styled("_", self.styles.title));
         }
@@ -230,16 +198,15 @@ pub(super) fn field_tail(text: &str, width: usize) -> String {
         return text.to_string();
     }
     let budget = width.saturating_sub(1);
-    let mut kept = Vec::new();
+    let mut start = text.len();
     let mut used = 0;
-    for grapheme in text.graphemes(true).rev() {
+    for (index, grapheme) in text.grapheme_indices(true).rev() {
         let cells = solaris_tui::util::display_width(grapheme);
         if used + cells > budget {
             break;
         }
         used += cells;
-        kept.push(grapheme);
+        start = index;
     }
-    kept.reverse();
-    format!("…{}", kept.concat())
+    format!("…{}", &text[start..])
 }

@@ -376,7 +376,6 @@ impl ConnectFlow {
                 InlineSelectOutcome::Picked(_) => self.confirm_model(),
                 InlineSelectOutcome::Handled => ConnectOutcome::Handled,
             },
-            ConnectStep::ApiKey => self.api_key_key(key),
             ConnectStep::BrowserAuth => {
                 if key.code == KeyCode::Char('c') && plain_text_key(&key) {
                     ConnectOutcome::CopyBrowserUrl(self.input.clone())
@@ -384,7 +383,7 @@ impl ConnectFlow {
                     ConnectOutcome::Handled
                 }
             }
-            ConnectStep::CustomProvider => self.custom_provider_key(key),
+            ConnectStep::ApiKey | ConnectStep::CustomProvider => self.field_key(key),
         }
     }
     fn confirm_provider(&mut self, index: usize) -> ConnectOutcome {
@@ -406,67 +405,39 @@ impl ConnectFlow {
         }
     }
 
-    fn api_key_key(&mut self, key: KeyEvent) -> ConnectOutcome {
+    fn field_key(&mut self, key: KeyEvent) -> ConnectOutcome {
+        let custom = matches!(self.step, ConnectStep::CustomProvider);
         match key.code {
+            KeyCode::Tab | KeyCode::Down if custom => self.move_field(1),
+            KeyCode::BackTab | KeyCode::Up if custom => self.move_field(-1),
+            KeyCode::Backspace => self.backspace(),
+            KeyCode::Char(c) if plain_text_key(&key) => self.type_char(c),
             KeyCode::Enter => {
-                let key_value = self.input.trim().to_string();
-                if key_value.is_empty() {
-                    ConnectOutcome::Handled
-                } else {
-                    ConnectOutcome::Submit(ConnectSubmit::ApiKey {
-                        provider_id: self.provider_id.clone(),
-                        provider_name: self.provider_name.clone(),
-                        key: key_value,
-                    })
-                }
-            }
-            KeyCode::Backspace => {
-                self.backspace();
-                ConnectOutcome::Handled
-            }
-            KeyCode::Char(c) if plain_text_key(&key) => {
-                self.type_char(c);
-                ConnectOutcome::Handled
-            }
-            _ => ConnectOutcome::Handled,
-        }
-    }
-
-    fn custom_provider_key(&mut self, key: KeyEvent) -> ConnectOutcome {
-        match key.code {
-            // Tab / Shift+Tab and ↓/↑ both switch fields.
-            KeyCode::Tab | KeyCode::Down => {
-                self.move_field(1);
-                ConnectOutcome::Handled
-            }
-            KeyCode::BackTab | KeyCode::Up => {
-                self.move_field(-1);
-                ConnectOutcome::Handled
-            }
-            KeyCode::Enter => {
-                // The URL is mandatory; an empty one just moves the cursor to
-                // the field that is still missing.
-                if self.input.trim().is_empty() {
-                    self.field = 0;
+                let value = self.input.trim();
+                if value.is_empty() {
+                    if custom {
+                        self.field = 0;
+                    }
                     return ConnectOutcome::Handled;
                 }
-                ConnectOutcome::Submit(ConnectSubmit::CustomProvider {
-                    provider_id: self.provider_id.clone(),
-                    provider_name: self.provider_name.clone(),
-                    base_url: self.input.trim().to_string(),
-                    api_key: self.input2.trim().to_string(),
-                })
+                return ConnectOutcome::Submit(if custom {
+                    ConnectSubmit::CustomProvider {
+                        provider_id: self.provider_id.clone(),
+                        provider_name: self.provider_name.clone(),
+                        base_url: value.to_owned(),
+                        api_key: self.input2.trim().to_owned(),
+                    }
+                } else {
+                    ConnectSubmit::ApiKey {
+                        provider_id: self.provider_id.clone(),
+                        provider_name: self.provider_name.clone(),
+                        key: value.to_owned(),
+                    }
+                });
             }
-            KeyCode::Backspace => {
-                self.backspace();
-                ConnectOutcome::Handled
-            }
-            KeyCode::Char(c) if plain_text_key(&key) => {
-                self.type_char(c);
-                ConnectOutcome::Handled
-            }
-            _ => ConnectOutcome::Handled,
+            _ => {}
         }
+        ConnectOutcome::Handled
     }
 
     // -- mouse -------------------------------------------------------------

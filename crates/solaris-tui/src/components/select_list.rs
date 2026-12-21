@@ -202,22 +202,24 @@ impl SelectList {
 
     fn refilter(&mut self) {
         let query = self.query.trim().to_lowercase();
-        let mut scored: Vec<(i32, usize)> = self
-            .items
-            .iter()
-            .enumerate()
-            .filter_map(|(index, item)| {
-                if query.is_empty() {
-                    return Some((0, index));
-                }
-                let haystack = format!("{} {}", item.label, item.description);
-                fuzzy_score(&query, &haystack).map(|score| (score, index))
-            })
-            .collect();
-
-        // Highest score first; stable for equal scores.
-        scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
-        self.matches = scored.into_iter().map(|(_, index)| index).collect();
+        self.matches.clear();
+        if query.is_empty() {
+            self.matches.extend(0..self.items.len());
+        } else {
+            let mut scored: Vec<_> = self
+                .items
+                .iter()
+                .enumerate()
+                .filter_map(|(index, item)| {
+                    let haystack = format!("{} {}", item.label, item.description);
+                    fuzzy_score(&query, &haystack).map(|score| (std::cmp::Reverse(score), index))
+                })
+                .collect();
+            // Original indices break ties in input order.
+            scored.sort_unstable();
+            self.matches
+                .extend(scored.into_iter().map(|(_, index)| index));
+        }
         self.version = self.version.wrapping_add(1);
 
         if self.selected >= self.matches.len() {
@@ -597,11 +599,24 @@ mod tests {
     }
 
     #[test]
+    fn equal_scores_preserve_input_order_across_filter_changes() {
+        let mut list = SelectList::new(vec![
+            SelectItem::new("z", "same"),
+            SelectItem::new("other", "different"),
+            SelectItem::new("a", "same"),
+        ]);
+        for c in ['s', 'a'] {
+            list.handle_filter_key(&KeyEvent::new(KeyCode::Char(c), KeyModifiers::empty()));
+            assert_eq!(list.matches, [0, 2]);
+        }
+    }
+
+    #[test]
     fn backspace_restores_matches() {
         let mut list = SelectList::new(items());
         list.handle_filter_key(&KeyEvent::new(KeyCode::Char('m'), KeyModifiers::empty()));
         list.handle_filter_key(&KeyEvent::new(KeyCode::Backspace, KeyModifiers::empty()));
-        assert_eq!(list.len(), 3);
+        assert_eq!(list.matches, [0, 1, 2]);
     }
 
     #[test]

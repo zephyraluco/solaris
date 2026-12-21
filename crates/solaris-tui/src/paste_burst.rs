@@ -101,16 +101,11 @@ impl PasteBurst {
 
     /// Flush buffered events whose timeout has elapsed.
     pub(crate) fn flush_if_due(&mut self, now: Instant) -> Option<FlushedBurst> {
-        let due = match &self.state {
-            BurstState::Idle => false,
-            BurstState::Pending { last_event, .. } => {
-                now.saturating_duration_since(*last_event) >= PENDING_FLUSH_TIMEOUT
-            }
-            BurstState::Active { last_event, .. } => {
-                now.saturating_duration_since(*last_event) >= ACTIVE_FLUSH_TIMEOUT
-            }
-        };
-        if due { self.flush() } else { None }
+        if self.poll_timeout(now) == Some(Duration::ZERO) {
+            self.flush()
+        } else {
+            None
+        }
     }
 
     /// Unconditionally flush whatever is currently buffered.
@@ -141,60 +136,19 @@ impl PasteBurst {
             return self.flush_then_pass(key);
         };
 
-        // Handle Active state first.
-        if let BurstState::Active {
-            text,
-            last_event,
-            last_was_cr,
-        } = &mut self.state
-        {
-            if now.saturating_duration_since(*last_event) <= ACTIVE_FLUSH_TIMEOUT {
+        match &mut self.state {
+            BurstState::Active {
+                text,
+                last_event,
+                last_was_cr,
+            } if now.saturating_duration_since(*last_event) <= ACTIVE_FLUSH_TIMEOUT => {
                 push_token(text, token, last_was_cr);
                 *last_event = now;
                 return BurstAction::Buffered;
             }
-            // Active burst timed out before this key arrived; flush it and
-            // process the new key freshly from Idle.
-            let flushed = self.flush();
-            let follow = self.handle_from_idle(key, token, has_more_queued, now);
-            return match (flushed, follow) {
-                (Some(flushed), BurstAction::PassThrough(next)) => BurstAction::Flush {
-                    flushed,
-                    next_key: Some(next),
-                },
-                (Some(flushed), BurstAction::Buffered) => BurstAction::Flush {
-                    flushed,
-                    next_key: None,
-                },
-                (None, action) => action,
-                (Some(_), BurstAction::Flush { .. }) => {
-                    unreachable!("handle_from_idle never flushes")
-                }
-            };
-        }
-
-        // Handle Pending state.
-        if let BurstState::Pending { last_event, .. } = &self.state {
-            if now.saturating_duration_since(*last_event) > BURST_CHAR_INTERVAL {
-                let flushed = self.flush();
-                let follow = self.handle_from_idle(key, token, has_more_queued, now);
-                return match (flushed, follow) {
-                    (Some(flushed), BurstAction::PassThrough(next)) => BurstAction::Flush {
-                        flushed,
-                        next_key: Some(next),
-                    },
-                    (Some(flushed), BurstAction::Buffered) => BurstAction::Flush {
-                        flushed,
-                        next_key: None,
-                    },
-                    (None, action) => action,
-                    (Some(_), BurstAction::Flush { .. }) => {
-                        unreachable!("handle_from_idle never flushes")
-                    }
-                };
-            }
-
-            if let BurstState::Pending { events, last_event } = &mut self.state {
+            BurstState::Pending { events, last_event }
+                if now.saturating_duration_since(*last_event) <= BURST_CHAR_INTERVAL =>
+            {
                 let already_has_newline = events
                     .iter()
                     .any(|ev| matches!(paste_token(ev), Some(PasteToken::Cr | PasteToken::Lf)));
@@ -216,14 +170,10 @@ impl PasteBurst {
                 };
 
                 if should_promote {
-                    let buffered = match std::mem::replace(&mut self.state, BurstState::Idle) {
-                        BurstState::Pending { events, .. } => events,
-                        _ => unreachable!(),
-                    };
-                    let mut text = String::with_capacity(buffered.len());
+                    let mut text = String::with_capacity(events.len());
                     let mut last_was_cr = false;
-                    for ev in buffered {
-                        if let Some(tok) = paste_token(&ev) {
+                    for ev in events {
+                        if let Some(tok) = paste_token(ev) {
                             push_token(&mut text, tok, &mut last_was_cr);
                         }
                     }
@@ -235,34 +185,24 @@ impl PasteBurst {
                 }
                 return BurstAction::Buffered;
             }
+            _ => {}
         }
 
-        // Idle state.
-        self.handle_from_idle(key, token, has_more_queued, now)
-    }
-
-    fn handle_from_idle(
-        &mut self,
-        key: KeyEvent,
-        token: PasteToken,
-        has_more_queued: bool,
-        now: Instant,
-    ) -> BurstAction {
-        match token {
-            // Standalone Enter or Tab with nothing queued behind it passes
-            // through immediately with zero latency.
-            PasteToken::Cr | PasteToken::Lf | PasteToken::Tab if !has_more_queued => {
-                BurstAction::PassThrough(key)
-            }
-            // Plain characters (and Enter/Tab that have more events queued
-            // right behind them) enter Pending briefly to detect a paste burst.
-            _ => {
-                self.state = BurstState::Pending {
-                    events: vec![key],
-                    last_event: now,
-                };
-                BurstAction::Buffered
-            }
+        // Idle or expired. Dispatch the old burst before handling the new key.
+        if !has_more_queued && matches!(token, PasteToken::Cr | PasteToken::Lf | PasteToken::Tab) {
+            return self.flush_then_pass(key);
+        }
+        let flushed = self.flush();
+        self.state = BurstState::Pending {
+            events: vec![key],
+            last_event: now,
+        };
+        match flushed {
+            Some(flushed) => BurstAction::Flush {
+                flushed,
+                next_key: None,
+            },
+            None => BurstAction::Buffered,
         }
     }
 
@@ -385,6 +325,42 @@ mod tests {
                 press(KeyCode::Enter),
             ]))
         );
+    }
+
+    #[test]
+    fn a_gap_between_bursts_keeps_the_next_character_buffered() {
+        let mut burst = PasteBurst::new();
+        let now = Instant::now();
+        let a = press(KeyCode::Char('a'));
+        let b = press(KeyCode::Char('b'));
+        burst.on_key(a, false, now);
+        let later = now + BURST_CHAR_INTERVAL + Duration::from_millis(1);
+        assert_eq!(
+            burst.on_key(b, false, later),
+            BurstAction::Flush {
+                flushed: FlushedBurst::Keys(vec![a]),
+                next_key: None,
+            }
+        );
+        assert_eq!(burst.flush(), Some(FlushedBurst::Keys(vec![b])));
+    }
+
+    #[test]
+    fn enter_after_an_expired_paste_is_dispatched_separately() {
+        let mut burst = PasteBurst::new();
+        let now = Instant::now();
+        let enter = press(KeyCode::Enter);
+        burst.on_key(enter, true, now);
+        burst.on_key(press(KeyCode::Char('x')), false, now);
+        let later = now + ACTIVE_FLUSH_TIMEOUT + Duration::from_millis(1);
+        assert_eq!(
+            burst.on_key(enter, false, later),
+            BurstAction::Flush {
+                flushed: FlushedBurst::Paste("\nx".into()),
+                next_key: Some(enter),
+            }
+        );
+        assert_eq!(burst.flush(), None);
     }
 
     #[test]
