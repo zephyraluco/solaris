@@ -48,10 +48,11 @@ pub(super) struct Server {
 }
 
 pub(super) struct Session {
+    cwd: PathBuf,
     _mcp: SessionMcp,
     pub(super) runtime: SessionRuntime,
     config: Mutex<Config>,
-    ask_mode: Arc<std::sync::atomic::AtomicBool>,
+    ask_mode: std::sync::atomic::AtomicBool,
     pub(super) operation: Arc<Mutex<()>>,
     pub(super) forms: bool,
 }
@@ -135,9 +136,15 @@ impl Server {
         if !cwd.is_dir() {
             return Err(invalid("cwd must be a directory"));
         }
-        if let Some(id) = resume
-            && let Some(existing) = self.sessions.lock().await.get(id.0.as_ref()).cloned()
-        {
+        // Release the registry lock before replaying history or awaiting config.
+        let existing = match resume {
+            Some(id) => self.sessions.lock().await.get(id.0.as_ref()).cloned(),
+            None => None,
+        };
+        if let (Some(id), Some(existing)) = (resume, existing) {
+            if existing.cwd != cwd {
+                return Err(invalid("session not found in this directory"));
+            }
             let history = existing
                 .runtime
                 .journal()
@@ -209,15 +216,12 @@ impl Server {
         mcp.register(&mut registry);
         let (approval_tx, approval_rx) = mpsc::unbounded_channel();
         let mut options =
-            AgentOptions::in_directory(cwd).with_selection(settings.selection.clone());
+            AgentOptions::in_directory(cwd.clone()).with_selection(settings.selection.clone());
         // Always wire `ChannelApprover` so switching to `Mode::Ask` or having
         // explicit `Ask` permission rules never falls back to silent `AlwaysApprove`.
         options.approver = Arc::new(ChannelApprover::new(approval_tx));
         options.execution = with_approval(settings.execution.clone(), settings.confirm_tools);
         let always_ask = requires_approval(&options.execution, settings.confirm_tools);
-        let ask_mode = Arc::new(std::sync::atomic::AtomicBool::new(
-            settings.mode == Mode::Ask,
-        ));
         options.questions = Some(Default::default());
         let child_backend = factory.clone();
         let config = Config {
@@ -235,36 +239,37 @@ impl Server {
             move |model| child_backend(model),
         );
         agent.attach_journal(journal).map_err(failure)?;
-        let runtime = self.runtime.open(agent).map_err(failure)?;
+        let session = Arc::new(Session {
+            cwd,
+            _mcp: mcp,
+            runtime: self.runtime.open(agent).map_err(failure)?,
+            config: Mutex::new(config),
+            ask_mode: std::sync::atomic::AtomicBool::new(settings.mode == Mode::Ask),
+            operation: Arc::default(),
+            forms: self.forms.load(std::sync::atomic::Ordering::Relaxed),
+        });
 
-        replay(connection, &id, history)?;
         let approval_connection = connection.clone();
-        let approval_session = runtime.clone();
+        let approval_session = Arc::downgrade(&session);
         let approval_id = id.clone();
-        let approval_ask_mode = Arc::clone(&ask_mode);
-        connection.spawn(async move {
-            approve_calls(
-                approval_connection,
-                approval_id,
-                approval_session,
-                approval_rx,
-                always_ask,
-                approval_ask_mode,
-            )
-            .await;
-            Ok(())
-        })?;
-        self.sessions.lock().await.insert(
-            id.0.to_string(),
-            Arc::new(Session {
-                _mcp: mcp,
-                runtime,
-                config: Mutex::new(config),
-                ask_mode,
-                operation: Arc::default(),
-                forms: self.forms.load(std::sync::atomic::Ordering::Relaxed),
-            }),
-        );
+        let start = replay(connection, &id, history).and_then(|()| {
+            connection.spawn(async move {
+                approve_calls(
+                    approval_connection,
+                    approval_id,
+                    approval_session,
+                    approval_rx,
+                    always_ask,
+                )
+                .await;
+                Ok(())
+            })
+        });
+        if let Err(error) = start {
+            self.runtime.close(id.0.as_ref());
+            return Err(error);
+        }
+        self.sessions.lock().await.insert(id.0.to_string(), session);
         Ok((id, config_options))
     }
 }
@@ -272,10 +277,9 @@ impl Server {
 async fn approve_calls(
     connection: ClientConnection,
     id: SessionId,
-    runtime: SessionRuntime,
+    session: std::sync::Weak<Session>,
     mut requests: mpsc::UnboundedReceiver<ApprovalRequest>,
     always_ask: bool,
-    ask_mode: Arc<std::sync::atomic::AtomicBool>,
 ) {
     loop {
         let request = tokio::select! {
@@ -288,14 +292,19 @@ async fn approve_calls(
         if reply.is_closed() {
             continue;
         }
-        if !always_ask && !ask_mode.load(std::sync::atomic::Ordering::Relaxed) {
+        // The session owns the approval sender. The receiver must not keep
+        // that sender alive while waiting for the next approval.
+        let Some(active) = session.upgrade() else {
+            return;
+        };
+        if !always_ask && !active.ask_mode.load(std::sync::atomic::Ordering::Relaxed) {
             let _ = reply.send(Approval::Approved);
             continue;
         }
         let request = RequestPermissionRequest::new(
             id.clone(),
             ToolCallUpdate::new(
-                call_id(runtime.snapshot().task_id, &call.id),
+                call_id(active.runtime.snapshot().task_id, &call.id),
                 ToolCallUpdateFields::new()
                     .title(call.name)
                     .raw_input(call.input),
@@ -305,6 +314,7 @@ async fn approve_calls(
                 PermissionOption::new("reject", "Reject", PermissionOptionKind::RejectOnce),
             ],
         );
+        drop(active);
         let response = tokio::select! {
             _ = connection.incoming_closed() => return,
             _ = reply.closed() => continue,
