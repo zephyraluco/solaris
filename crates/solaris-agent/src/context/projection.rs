@@ -4,14 +4,15 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 use solaris_backend::{ContextUsage, Usage};
 use solaris_types::ToolSpec;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 #[derive(Debug, Clone)]
 pub(crate) struct Header {
     pub base_id: String,
     pub request_id: String,
-    system: String,
-    pub tools: Vec<Arc<ToolDefinition>>,
+    system: Arc<str>,
+    tools: Arc<[ToolDefinition]>,
+    tokens: Arc<OnceLock<u64>>,
 }
 fn digest(value: &impl Serialize) -> String {
     serde_json::to_vec(value)
@@ -19,24 +20,26 @@ fn digest(value: &impl Serialize) -> String {
         .unwrap_or_default()
 }
 impl Header {
+    pub fn tools(&self) -> impl Iterator<Item = &ToolDefinition> {
+        self.tools.iter()
+    }
+
     pub fn new(model: &str, system: &str, tools: &[ToolSpec]) -> Self {
         let request_id = digest(&(model, system, tools));
         Self {
             base_id: request_id.clone(),
             request_id,
             system: system.into(),
+            tokens: Arc::default(),
             tools: tools
                 .iter()
                 .filter_map(|tool| {
-                    rig_core::message::ToolName::new(&tool.name)
-                        .ok()
-                        .map(|name| {
-                            Arc::new(ToolDefinition::new(
-                                name,
-                                &tool.description,
-                                tool.parameters.clone(),
-                            ))
-                        })
+                    let name = rig_core::message::ToolName::new(&tool.name).ok()?;
+                    Some(ToolDefinition::new(
+                        name,
+                        &tool.description,
+                        tool.parameters.clone(),
+                    ))
                 })
                 .collect(),
         }
@@ -52,18 +55,19 @@ fn estimate_messages(messages: &[Arc<Message>]) -> u64 {
 }
 
 fn header_tokens(header: &Header) -> u64 {
-    let counter = rig_memory::HeuristicTokenCounter::default();
-    let prompt = if header.system.is_empty() {
-        0
-    } else {
-        counter.count(&Message::system(&header.system))
-    };
-    let tools = header
-        .tools
-        .iter()
-        .map(|tool| counter.count_tool(tool))
-        .fold(0, usize::saturating_add);
-    prompt.saturating_add(tools) as u64
+    *header.tokens.get_or_init(|| {
+        let counter = rig_memory::HeuristicTokenCounter::default();
+        let prompt = if header.system.is_empty() {
+            0
+        } else {
+            counter.count(&Message::system(header.system.as_ref()))
+        };
+        let tools = header
+            .tools()
+            .map(|tool| counter.count_tool(tool))
+            .fold(0, usize::saturating_add);
+        prompt.saturating_add(tools) as u64
+    })
 }
 
 // A projection only grows between resets. Reuse the estimate for the same
@@ -84,10 +88,12 @@ impl Estimate {
                 tokens: 0,
             };
         }
-        self.tokens = self
-            .tokens
-            .saturating_add(estimate_messages(&history[self.end..]));
-        self.end = history.len();
+        if self.end < history.len() {
+            self.tokens = self
+                .tokens
+                .saturating_add(estimate_messages(&history[self.end..]));
+            self.end = history.len();
+        }
         self.tokens
     }
 }
@@ -112,19 +118,21 @@ impl Projection {
     }
     /// Keep shared native messages stable while the SDK extends its history.
     /// Any edit, replacement or rollback invalidates the process-local anchor.
-    pub fn sync(&mut self, messages: &[Arc<Message>]) {
-        let prefix = self.history.messages();
-        if prefix.len() > messages.len()
-            || !prefix
-                .iter()
-                .zip(messages)
-                .all(|(left, right)| Arc::ptr_eq(left, right) || left == right)
-        {
+    pub fn sync<'a>(&mut self, messages: impl IntoIterator<Item = &'a Arc<Message>> + Clone) {
+        // Consume borrowed references through the common prefix. Only new
+        // entries need an owned Arc, including when the prompt is chained on.
+        let mut remaining = messages.clone().into_iter();
+        let unchanged = self.history.messages().iter().all(|old| {
+            remaining
+                .next()
+                .is_some_and(|next| Arc::ptr_eq(old, next) || old == next)
+        });
+        if !unchanged {
             *self = Self::default();
+            remaining = messages.into_iter();
         }
         self.initialized = true;
-        self.history
-            .extend(messages.iter().skip(self.history.messages().len()).cloned());
+        self.history.extend(remaining.cloned());
         if let Some(request) = &mut self.request
             && let Some(usage) = request.pending.take()
         {
@@ -174,11 +182,15 @@ impl Projection {
             .filter(|request| request.header == header.request_id)
             .and_then(|request| {
                 let anchor = self.anchor.as_ref()?;
-                let at = self.history.index_of(anchor.through)?;
-                if at != request.len && at + 1 != request.len {
+                // A measurement ends at the reply or at the last input.
+                let end = if self.history.id(request.len) == Some(anchor.through) {
+                    request.len + 1
+                } else if self.history.id(request.len.checked_sub(1)?) == Some(anchor.through) {
+                    request.len
+                } else {
                     return None;
-                }
-                Some((anchor.usage.context_tokens()?, at + 1))
+                };
+                Some((anchor.usage.context_tokens()?, end))
             });
         let (base, start) = measured.unwrap_or_else(|| (header_tokens(header), 0));
         let tokens = base.saturating_add(self.estimate.count(history, start));

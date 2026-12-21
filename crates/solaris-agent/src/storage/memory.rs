@@ -285,9 +285,9 @@ impl Conversation {
         }
         self.publish();
     }
-    pub(crate) fn publish_projection(
+    pub(crate) fn publish_projection<'a>(
         &self,
-        messages: &[Arc<rig_core::message::Message>],
+        messages: impl IntoIterator<Item = &'a Arc<rig_core::message::Message>> + Clone,
         header: &crate::context::projection::Header,
         sent: bool,
     ) -> solaris_backend::ContextUsage {

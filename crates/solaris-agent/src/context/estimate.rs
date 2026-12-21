@@ -14,13 +14,13 @@ pub(crate) fn request_tokens(request: &CompletionRequest) -> u32 {
     u32::try_from(messages.chain(tools).fold(0usize, usize::saturating_add)).unwrap_or(u32::MAX)
 }
 
-pub(crate) fn usage(input_tokens: u32, response: &CompletionResponse) -> Usage {
+pub(crate) fn usage(input_tokens: impl FnOnce() -> u32, response: &CompletionResponse) -> Usage {
     if response.usage.input_tokens.is_some() || response.usage.output_tokens.is_some() {
         return Usage::from(response.usage);
     }
     let output = Message::Assistant(AssistantMessage::new(response.choice.to_vec()));
     Usage {
-        input_tokens,
+        input_tokens: input_tokens(),
         output_tokens: u32::try_from(HeuristicTokenCounter::default().count(&output))
             .unwrap_or(u32::MAX),
         estimated: true,
@@ -59,8 +59,9 @@ mod tests {
             serde_json::json!({"type":"object"}),
         ));
         assert!(request_tokens(&request) > plain);
-        let estimated = usage(request_tokens(&request), &response(Default::default()));
+        let estimated = usage(|| request_tokens(&request), &response(Default::default()));
         assert!(estimated.estimated);
+        assert_eq!(estimated.input_tokens, request_tokens(&request));
         assert!(
             estimated.output_tokens > 0,
             "tool-only output must consume estimated tokens"
@@ -73,7 +74,10 @@ mod tests {
         reported.input_tokens = Some(100);
         reported.output_tokens = Some(10);
         reported.cached_input_tokens = Some(20);
-        let measured = usage(999, &response(reported));
+        let measured = usage(
+            || panic!("reported usage must skip history estimation"),
+            &response(reported),
+        );
         assert_eq!(measured, Usage::new(80, 10).with_cache(20, 0));
         assert!(!measured.estimated);
     }
