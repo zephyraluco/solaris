@@ -1,5 +1,4 @@
 //! Product request options through official HTTP middleware. Framing stays in Rig.
-use std::borrow::Cow;
 
 use rig_core::{
     driver::{Exchange, Opening, Transport},
@@ -13,41 +12,36 @@ use rig_core::{
 
 impl crate::Backend {
     pub(crate) fn request_http(&self, repairs: &[crate::policy::Repair]) -> DynHttpClient {
-        let session = match &self.session_id {
-            Some(id) => Cow::Owned(id.clone()),
-            None => Cow::Borrowed(super::client::session_id()),
-        };
-        let session_header = self.endpoint.session_header.map(|name| {
-            let parsed_name = reqwest::header::HeaderName::from_bytes(name.as_bytes());
-            let parsed_value = match &session {
-                Cow::Borrowed(static_id) => {
-                    Ok(reqwest::header::HeaderValue::from_static(static_id))
-                }
-                Cow::Owned(id) => reqwest::header::HeaderValue::from_str(id),
-            };
-            (parsed_name, parsed_value)
-        });
-        let account = self
-            .chatgpt
-            .as_ref()
-            .map(|(account, _)| account.parse::<reqwest::header::HeaderValue>());
         DynHttpClient::new(rig_reqwest::ReqwestClient::from(self.client.clone())).with_middleware(
             RequestOptions {
-                session_header,
-                account,
+                headers: self.request_headers(),
                 repairs: repairs.to_vec(),
             },
         )
     }
+    // Validate all product headers before changing the outgoing request.
+    fn request_headers(&self) -> std::result::Result<HeaderMap, String> {
+        use reqwest::header::{HeaderName, HeaderValue};
+        let mut headers = HeaderMap::new();
+        if let Some(name) = self.endpoint.session_header {
+            let name = HeaderName::from_bytes(name.as_bytes()).map_err(|e| e.to_string())?;
+            let value = match self.session_id.as_deref() {
+                Some(id) => HeaderValue::from_str(id).map_err(|e| e.to_string())?,
+                None => HeaderValue::from_static(super::client::session_id()),
+            };
+            headers.insert(name, value);
+        }
+        if let Some((account, _)) = &self.chatgpt {
+            let value = HeaderValue::from_str(account).map_err(|e| e.to_string())?;
+            headers.insert("chatgpt-account-id", value);
+            headers.insert("originator", HeaderValue::from_static("solaris"));
+        }
+        Ok(headers)
+    }
 }
+
 struct RequestOptions {
-    session_header: Option<(
-        std::result::Result<reqwest::header::HeaderName, reqwest::header::InvalidHeaderName>,
-        std::result::Result<reqwest::header::HeaderValue, reqwest::header::InvalidHeaderValue>,
-    )>,
-    account: Option<
-        std::result::Result<reqwest::header::HeaderValue, reqwest::header::InvalidHeaderValue>,
-    >,
+    headers: std::result::Result<HeaderMap, String>,
     repairs: Vec<crate::policy::Repair>,
 }
 impl HttpMiddleware for RequestOptions {
@@ -57,27 +51,12 @@ impl HttpMiddleware for RequestOptions {
         headers: &'a mut HeaderMap,
     ) -> WasmBoxedFuture<'a, Result<()>> {
         Box::pin(async move {
-            if let Some((name, value)) = &self.session_header {
-                let name = name
-                    .as_ref()
-                    .map_err(|error| rig_core::http_client::Error::permanent(error.to_string()))?
-                    .clone();
-                let value = value
-                    .as_ref()
-                    .map_err(|error| rig_core::http_client::Error::permanent(error.to_string()))?
-                    .clone();
-                headers.insert(name, value);
-            }
-            if let Some(account) = &self.account {
-                let value = account
-                    .as_ref()
-                    .map_err(|error| rig_core::http_client::Error::permanent(error.to_string()))?
-                    .clone();
-                headers.insert("chatgpt-account-id", value);
-                headers.insert(
-                    "originator",
-                    reqwest::header::HeaderValue::from_static("solaris"),
-                );
+            let prepared = self
+                .headers
+                .as_ref()
+                .map_err(|message| rig_core::http_client::Error::permanent(message.clone()))?;
+            for (name, value) in prepared {
+                headers.insert(name.clone(), value.clone());
             }
             Ok(())
         })

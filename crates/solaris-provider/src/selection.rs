@@ -151,24 +151,21 @@ type EnvLookup<'a> = &'a Environment;
 /// provider it is talking to. With no usable credential it returns a backend
 /// that refuses turns with an explanation instead of reaching the network.
 pub fn choose_backend(auth: &AuthStore, model: &str, options: BackendOptions) -> BackendChoice {
-    let selected = options
+    let mapped = options
         .configuration
         .selection(model)
-        .map(|s| s.provider.as_str())
-        .or_else(|| auth.active_provider());
-    if let Some(provider) = selected {
-        if options.configuration.endpoint(provider).is_some() {
-            return configured_backend(auth, provider, model, &options);
-        }
-        if auth.active_provider() != Some(provider) && provider_spec(provider).is_some() {
-            let mut selected_auth = auth.clone();
-            selected_auth.activate(provider);
-            return choose_backend(&selected_auth, model, options);
-        }
+        .map(|s| s.provider.as_str());
+    if let Some(provider) = mapped.or_else(|| auth.active_provider())
+        && let Some(endpoint) = options.configuration.endpoint(provider)
+    {
+        return configured_backend(auth, provider, endpoint, model, &options);
     }
     let lookup = &options.environment;
 
-    let Some(spec) = active_provider(auth, lookup) else {
+    let Some(spec) = mapped
+        .and_then(provider_spec)
+        .or_else(|| active_provider(auth, lookup))
+    else {
         return BackendChoice::unconnected(
             CredentialSource::Missing,
             "no provider is connected — run /connect to add a credential".to_string(),
@@ -177,7 +174,7 @@ pub fn choose_backend(auth: &AuthStore, model: &str, options: BackendOptions) ->
         );
     };
 
-    let Some((base_url, secret, source)) = resolve(spec, auth, lookup) else {
+    let Some(route) = resolve(spec, auth, lookup) else {
         return BackendChoice::unconnected(
             CredentialSource::Missing,
             missing_credential_message(spec),
@@ -186,38 +183,52 @@ pub fn choose_backend(auth: &AuthStore, model: &str, options: BackendOptions) ->
         );
     };
 
-    // The protocol follows the model, so it is resolved once the model is.
-    let chatgpt = if spec.id == "openai" {
-        match auth.credential("openai") {
-            Some(Credential::ChatGpt {
-                account_id,
-                expires_at,
-                ..
-            }) => Some((account_id.clone(), *expires_at)),
-            _ => None,
+    // Resolve the catalog and wire protocol together. Account models must
+    // wait for discovery and never inherit public API pricing.
+    let config = &options.configuration;
+    let (model, plan, source, account) = match route {
+        Route::Account { token, id, expires } => {
+            let resolved = config.resolve(spec.id, model).without_pricing();
+            let plan = builtin_plan(
+                spec,
+                resolved,
+                solaris_backend::Wire::OpenAiResponses,
+                "https://chatgpt.com/backend-api/codex".into(),
+                Some(token),
+            );
+            (
+                model.to_owned(),
+                plan,
+                CredentialSource::Stored,
+                Some((id, expires)),
+            )
         }
-    } else {
-        None
+        Route::Api {
+            base_url,
+            secret,
+            source,
+        } => {
+            let model = real_model(config, spec.id, model);
+            let resolved = config.resolve(spec.id, &model);
+            let wire = config.wire(spec.id, &resolved, spec.wire);
+            (
+                model,
+                builtin_plan(spec, resolved, wire, base_url, secret),
+                source,
+                None,
+            )
+        }
     };
-    // Account-authorized models come from the remote Codex catalog, not the
-    // public API catalog. Keep an unnamed model empty until discovery answers.
-    let model = if chatgpt.is_some() {
-        model.to_string()
-    } else {
-        real_model(&options.configuration, spec.id, model)
-    };
-    let resolved = options.configuration.resolve(spec.id, &model);
-    let resolved = if chatgpt.is_some() {
-        resolved.without_pricing()
-    } else {
-        resolved
-    };
-    let wire = if chatgpt.is_some() {
-        solaris_backend::Wire::OpenAiResponses
-    } else {
-        options.configuration.wire(spec.id, &resolved, spec.wire)
-    };
+    connect(spec.id, &model, plan, source, account, &options)
+}
 
+fn builtin_plan(
+    spec: &ProviderSpec,
+    resolved: crate::ResolvedModel,
+    wire: solaris_backend::Wire,
+    base_url: String,
+    secret: Option<String>,
+) -> TurnPlan {
     let endpoint = Endpoint {
         wire,
         session_header: spec.session_header,
@@ -229,43 +240,39 @@ pub fn choose_backend(auth: &AuthStore, model: &str, options: BackendOptions) ->
     };
     let prompt_cache_key = is_openai_host(&endpoint.base_url).then_some(PROMPT_CACHE_KEY);
 
-    // Everything platform-specific is decided here, so the backend can stay a
-    // transport: which model, how long a reply, what it costs, and whether a
-    // prompt-cache key rides along.
-    let plan = TurnPlan {
+    TurnPlan {
         prompt_cache_key,
         model: resolved.parameters,
         endpoint,
-    };
-
-    connect(spec.id, &model, plan, source, chatgpt, &options)
+    }
 }
 
 fn configured_backend(
     auth: &AuthStore,
     provider: &str,
+    endpoint: &crate::ProviderEndpoint,
     model: &str,
     options: &BackendOptions,
 ) -> BackendChoice {
-    let endpoint = options
-        .configuration
-        .endpoint(provider)
-        .expect("selected endpoint");
-    let credential = endpoint.credential.as_deref();
-    let secret = credential
-        .and_then(|id| auth.credential(id))
-        .and_then(secret_of);
-    // Subscription OAuth tokens must never be forwarded to a custom host.
-    if credential.is_some_and(|id| matches!(auth.credential(id), Some(Credential::ChatGpt { .. })))
-        || (credential.is_some() && secret.is_none())
-    {
-        return BackendChoice::unconnected(
-            CredentialSource::Missing,
-            format!("{provider} needs its configured API credential — run /connect"),
-            model,
-            Arc::clone(&options.configuration),
-        );
-    }
+    let (secret, source) = match endpoint.credential.as_deref() {
+        None => (None, CredentialSource::None),
+        Some(id) => {
+            // Account tokens are scoped to the Codex integration.
+            let Some(secret) = auth
+                .credential(id)
+                .filter(|credential| !matches!(credential, Credential::ChatGpt { .. }))
+                .and_then(secret_of)
+            else {
+                return BackendChoice::unconnected(
+                    CredentialSource::Missing,
+                    format!("{provider} needs its configured API credential — run /connect"),
+                    model,
+                    Arc::clone(&options.configuration),
+                );
+            };
+            (Some(secret), CredentialSource::Stored)
+        }
+    };
     let resolved = options.configuration.resolve(provider, model);
     let base_url = endpoint.base_url.trim_end_matches('/').to_owned();
     let plan = TurnPlan {
@@ -281,11 +288,6 @@ fn configured_backend(
         model: resolved.parameters,
 
         prompt_cache_key: None,
-    };
-    let source = if credential.is_some() {
-        CredentialSource::Stored
-    } else {
-        CredentialSource::None
     };
     connect(provider, model, plan, source, None, options)
 }
@@ -448,16 +450,25 @@ fn active_provider(auth: &AuthStore, lookup: EnvLookup<'_>) -> Option<&'static P
         .find(|spec| lookup(spec.env_keys).is_some())
 }
 
+enum Route {
+    Api {
+        base_url: String,
+        secret: Option<String>,
+        source: CredentialSource,
+    },
+    Account {
+        token: String,
+        id: String,
+        expires: u64,
+    },
+}
+
 /// Resolve `spec` to an endpoint, a secret and where that secret came from.
 ///
 /// `None` means there is nothing to send a request to at all. The environment
 /// wins over the file, so a shell can point solaris at a different key without
 /// editing `auth.json`.
-fn resolve(
-    spec: &'static ProviderSpec,
-    auth: &AuthStore,
-    lookup: EnvLookup<'_>,
-) -> Option<(String, Option<String>, CredentialSource)> {
+fn resolve(spec: &'static ProviderSpec, auth: &AuthStore, lookup: EnvLookup<'_>) -> Option<Route> {
     let stored = auth.credential(spec.id);
 
     // Account tokens are scoped to the Codex integration, never the public API
@@ -465,16 +476,15 @@ fn resolve(
     if let Some(Credential::ChatGpt {
         access_token,
         account_id,
+        expires_at,
         ..
     }) = stored
     {
         return (spec.id == "openai" && !access_token.is_empty() && !account_id.is_empty()).then(
-            || {
-                (
-                    "https://chatgpt.com/backend-api/codex".to_string(),
-                    Some(access_token.clone()),
-                    CredentialSource::Stored,
-                )
+            || Route::Account {
+                token: access_token.clone(),
+                id: account_id.clone(),
+                expires: *expires_at,
             },
         );
     }
@@ -494,15 +504,27 @@ fn resolve(
     let base_url = endpoint_base_url(&base_url);
 
     if let Some((name, key)) = lookup(spec.env_keys) {
-        return Some((base_url, Some(key), CredentialSource::Env(name)));
+        return Some(Route::Api {
+            base_url,
+            secret: Some(key),
+            source: CredentialSource::Env(name),
+        });
     }
 
-    match stored.map(secret_of).unwrap_or_default() {
-        Some(secret) => Some((base_url, Some(secret), CredentialSource::Stored)),
+    match stored.and_then(secret_of) {
+        Some(secret) => Some(Route::Api {
+            base_url,
+            secret: Some(secret),
+            source: CredentialSource::Stored,
+        }),
         // A provider that authenticates with a key cannot be called without
         // one; a local runtime and a keyless endpoint can.
         None if matches!(spec.auth, AuthKind::ApiKey | AuthKind::ChatGpt) => None,
-        None => Some((base_url, None, CredentialSource::None)),
+        None => Some(Route::Api {
+            base_url,
+            secret: None,
+            source: CredentialSource::None,
+        }),
     }
 }
 
@@ -1033,6 +1055,32 @@ mod configured_tests {
             environment: empty_environment(), ..Default::default()
         }
     }
+    #[test]
+    fn a_named_model_overrides_the_active_builtin_provider_for_one_choice() {
+        let mut auth = AuthStore::new();
+        auth.store(
+            "anthropic",
+            Credential::ApiKey {
+                key: "test-key".into(),
+            },
+        );
+        auth.activate("openai");
+        let mut opts = options();
+        opts.configuration = Arc::new(
+            crate::ProviderConfig::from_json(
+                r#"{
+            "models":{"fast":{"provider":"anthropic","request_id":"claude-sonnet-4-5"}}
+        }"#,
+            )
+            .expect("model alias"),
+        );
+
+        let choice = choose_backend(&auth, "fast", opts);
+        assert_eq!(choice.provider_id.as_deref(), Some("anthropic"));
+        assert_eq!(choice.source, CredentialSource::Stored);
+        assert_eq!(auth.active_provider(), Some("openai"));
+    }
+
     #[tokio::test]
     async fn named_model_selects_custom_endpoint_and_fixes_request_facts_without_io() {
         let mut auth = AuthStore::new();
