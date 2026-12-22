@@ -1,6 +1,5 @@
 //! Solaris process entry point.
 
-mod acp;
 mod cli;
 mod session_mcp;
 

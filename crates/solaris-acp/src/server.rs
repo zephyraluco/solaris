@@ -8,13 +8,18 @@ use agent_client_protocol::{Agent as AcpAgent, Stdio};
 use solaris_agent::{Runtime, RuntimeCommand};
 use tokio::sync::Mutex;
 
+use super::SessionFactory;
 use super::session::{
-    ClientConnection, Server, Settings, configure, failure, finish_prompt, invalid, start_prompt,
+    ClientConnection, Server, configure, failure, finish_prompt, invalid, start_prompt,
 };
 
-pub(crate) async fn serve(settings: Settings) -> anyhow::Result<()> {
+pub async fn serve(
+    mcp: solaris_mcp::McpConfig,
+    factory: impl SessionFactory,
+) -> anyhow::Result<()> {
     let server = Arc::new(Server {
-        settings,
+        mcp,
+        factory,
         runtime: Runtime::default(),
         sessions: Mutex::default(),
         forms: Default::default(),

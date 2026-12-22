@@ -1,0 +1,20 @@
+[package]
+name = "solaris-acp"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "ACP v1 stdio server for Solaris"
+
+[lints]
+workspace = true
+
+[dependencies]
+agent-client-protocol = { version = "5.4.0", features = ["stdio"] }
+anyhow.workspace = true
+base64.workspace = true
+futures.workspace = true
+solaris-agent.workspace = true
+solaris-mcp.workspace = true
+solaris-tools.workspace = true
+tokio.workspace = true

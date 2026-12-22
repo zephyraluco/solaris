@@ -65,3 +65,22 @@ pub(super) fn merge_mcp(
     }
     Ok(config)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use agent_client_protocol::v1::schema::{McpServerHttp, McpServerStdio};
+
+    #[test]
+    fn client_cannot_override_a_configured_server() {
+        let http = || McpServer::Http(McpServerHttp::new("docs", "https://example.org/mcp"));
+        let config = merge_mcp(McpConfig::default(), vec![http()]).unwrap();
+        assert!(merge_mcp(config, vec![http()]).is_err());
+    }
+
+    #[test]
+    fn client_executable_requires_an_absolute_path() {
+        let server = McpServer::Stdio(McpServerStdio::new("docs", "relative/server"));
+        assert!(merge_mcp(McpConfig::default(), vec![server]).is_err());
+    }
+}

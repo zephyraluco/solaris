@@ -4,11 +4,15 @@
 
 ## 1. 模块与依赖
 
-Cargo workspace 包含八个 crate，使用 Rust edition 2024，在根 `Cargo.toml` 统一声明 `rust-version = "1.97.1"` 与共享外部依赖（`rig-*`、`reqwest`、`tempfile`、`sha2`、`base64` 等）。生产代码依赖方向如下；底层 crate（`solaris-backend`、`solaris-provider`）的测试同样自包含，不反向依赖上层 `solaris-agent`。
+Cargo workspace 包含九个 crate，使用 Rust edition 2024，在根 `Cargo.toml` 统一声明 `rust-version = "1.97.1"` 与共享外部依赖（`rig-*`、`reqwest`、`tempfile`、`sha2`、`base64` 等）。生产代码依赖方向如下；底层 crate（`solaris-backend`、`solaris-provider`）的测试同样自包含，不反向依赖上层 `solaris-agent`。
 
 ```mermaid
 graph TD
     app[solaris · 应用组装] --> agent[solaris-agent · 会话与策略]
+    app --> acp[solaris-acp · ACP v1 服务]
+    acp --> agent
+    acp --> tools
+    acp --> mcp
     app --> provider[solaris-provider · 配置与认证]
     app --> tools[solaris-tools · 工具与执行环境]
     app --> mcp[solaris-mcp · 协议适配]
@@ -25,7 +29,8 @@ graph TD
 
 | Crate | 职责 | 主要入口 |
 | --- | --- | --- |
-| `solaris` | CLI、TUI、ACP 适配、桌面宿主线程与共享会话组装 | `main.rs`、`application/`、`desktop/`、`cli/`、`tui/`、`acp/` |
+| `solaris` | CLI、TUI、ACP 会话工厂、桌面宿主线程与共享会话组装 | `main.rs`、`application/`、`desktop/`、`cli/`、`tui/` |
+| `solaris-acp` | ACP v1 协议、会话管理、事件转发、审批与提问 | `server.rs`、`session.rs`、`input.rs`、`questions.rs` |
 | `solaris-provider` | 连接预设、用户端点、官方模型事实解析、凭据存储与刷新、远程模型列表 | `config.rs`、`selection.rs`、`credentials/`、`discovery.rs` |
 | `solaris-backend` | Rig 原生模型连接、协议选择、HTTP 策略与连接池复用、有限重试、请求用量转换 | `lib.rs`、`connection.rs`、`client.rs`、`request.rs`、`http.rs` |
 | `solaris-agent` | 会话入口、SDK 执行器集成、审批、任务调度、队列、压缩、子代理、持久化 | `runtime/`、`execution/`、`policy/`、`context/`、`tasks.rs`、`storage/` |
@@ -41,7 +46,7 @@ graph TD
 - `application/` 加载配置和资源，按工作目录查找历史，应用 provider 与模型覆盖项，并组装会话。CLI、TUI 和 ACP 共用会话日志的打开规则。
 - `cli/` 分派配置查询、历史操作和会话运行。Headless 适配负责单轮输入、逐行 JSON 和退出状态。
 - `tui/` 持有编辑器、弹窗、视口和会话投影。切换会话时先准备目标和历史，再绑定显示与事件订阅。
-- `acp/` 负责协议请求、每会话的 MCP 连接、事件转发与审批。每个会话从请求指定的工作目录加载项目资源。
+- `cli/acp.rs` 实现 `solaris_acp::SessionFactory`，按工作目录创建或恢复会话、加载资源并连接 MCP。`solaris-acp` 负责协议请求、事件转发和审批，持有每个会话的 MCP 资源直至会话释放。
 
 ## 2. Rig 与 Solaris 的责任边界
 

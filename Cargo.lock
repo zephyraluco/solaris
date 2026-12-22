@@ -3599,11 +3599,9 @@ dependencies = [
 name = "solaris"
 version = "0.1.0"
 dependencies = [
- "agent-client-protocol",
  "anyhow",
  "arboard",
  "async-trait",
- "base64 0.23.1",
  "chrono",
  "clap",
  "crossterm",
@@ -3612,6 +3610,7 @@ dependencies = [
  "rig-core",
  "serde",
  "serde_json",
+ "solaris-acp",
  "solaris-agent",
  "solaris-mcp",
  "solaris-provider",
@@ -3621,6 +3620,20 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "unicode-segmentation",
+]
+
+[[package]]
+name = "solaris-acp"
+version = "0.1.0"
+dependencies = [
+ "agent-client-protocol",
+ "anyhow",
+ "base64 0.23.1",
+ "futures",
+ "solaris-agent",
+ "solaris-mcp",
+ "solaris-tools",
+ "tokio",
 ]
 
 [[package]]
