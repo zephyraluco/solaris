@@ -31,9 +31,9 @@ async fn run_summary(
         effect::{Answered, EffectId, EffectKind},
         serve::{Dispatch, Serve},
     };
-    let input_tokens = crate::context::estimate::request_tokens(&request);
+    let request = Arc::new(request);
     let kind = EffectKind::Completion {
-        request: Arc::new(request),
+        request: Arc::clone(&request),
         stream: true,
     };
     let answer = tokio::select! {
@@ -44,7 +44,10 @@ async fn run_summary(
     let Ok(Answered::Completion(response)) = answer else {
         return None;
     };
-    let usage = crate::context::estimate::usage(input_tokens, &response);
+    let usage = crate::context::estimate::usage(
+        || crate::context::estimate::request_tokens(&request),
+        &response,
+    );
     let cost = client.settle(usage, response.usage.cost).ok()?;
     outcome.usage = outcome.usage.merge(usage);
     outcome.cost_usd += cost;

@@ -1,5 +1,5 @@
 //! Stable text anchors independent of viewport rows. Layout whitespace is not an identity.
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Arc;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
@@ -28,7 +28,7 @@ struct Glyph {
 }
 
 /// Shared immutable layout. Rebuild on content/layout changes, not every frame.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct TextDocument {
     rows: Vec<Arc<DocumentRow>>,
     row_parts: Vec<(u64, usize)>,
@@ -110,56 +110,63 @@ impl PartIndex {
 
 impl TextDocument {
     pub fn new(rows: Vec<DocumentRow>) -> Self {
-        Self::assemble(rows.into_iter().map(Arc::new).collect())
+        let mut document = Self::default();
+        document.replace_suffix(0, rows);
+        document
     }
 
-    /// Keep the immutable prefix and its part indexes; only index changed parts.
-    /// Old documents remain usable by selections held across a streaming update.
+    /// Build a separate snapshot when the previous layout must remain readable.
     pub fn with_suffix(&self, from: usize, suffix: Vec<DocumentRow>) -> Self {
+        let mut next = if from == 0 {
+            Self::default()
+        } else {
+            self.clone()
+        };
+        next.replace_suffix(from, suffix);
+        next
+    }
+
+    /// Update an exclusively owned document without copying unchanged rows or indexes.
+    pub fn replace_suffix(&mut self, from: usize, suffix: Vec<DocumentRow>) {
         let keep = from.min(self.rows.len());
         if keep == 0 {
-            return Self::new(suffix);
+            self.parts.clear();
         }
-
-        let mut rows = Vec::with_capacity(keep + suffix.len());
-        rows.extend(self.rows[..keep].iter().cloned());
-        rows.extend(suffix.into_iter().map(Arc::new));
-
-        let mut row_parts = Vec::with_capacity(rows.len());
-        row_parts.extend_from_slice(&self.row_parts[..keep]);
-
-        // Only parts touched by the removed tail or the appended suffix need updating.
-        let mut touched = HashSet::new();
-        for line in &self.rows[keep..] {
-            touched.insert(line.part);
-        }
-        for line in &rows[keep..] {
-            touched.insert(line.part);
-        }
-
-        let mut parts = self.parts.clone();
-        let mut updated_rows: HashMap<u64, Vec<usize>> = HashMap::with_capacity(touched.len());
-        for &part in &touched {
-            if let Some(old) = self.parts.get(&part) {
-                let prefix_end = old.global_rows.partition_point(|&row| row < keep);
-                if prefix_end > 0 {
-                    updated_rows.insert(part, old.global_rows[..prefix_end].to_vec());
-                }
+        let Self {
+            rows,
+            row_parts,
+            parts,
+        } = self;
+        // Removed and appended rows can both belong to a retained part.
+        // Seed each affected part from its prefix exactly once.
+        let mut changes = HashMap::<u64, Vec<usize>>::new();
+        let prefix = |part: &u64| {
+            let Some(old) = parts.get(part) else {
+                return Vec::new();
+            };
+            let end = old.global_rows.partition_point(|&row| row < keep);
+            old.global_rows[..end].to_vec()
+        };
+        if keep > 0 {
+            for line in &rows[keep..] {
+                changes.entry(line.part).or_insert_with_key(prefix);
             }
         }
-        for (offset, line) in rows[keep..].iter().enumerate() {
-            let row = keep + offset;
-            let list = updated_rows.entry(line.part).or_default();
+        rows.truncate(keep);
+        row_parts.truncate(keep);
+        rows.extend(suffix.into_iter().map(Arc::new));
+        row_parts.reserve(rows.len() - keep);
+        for (row, line) in rows.iter().enumerate().skip(keep) {
+            let list = changes.entry(line.part).or_insert_with_key(prefix);
             row_parts.push((line.part, list.len()));
             list.push(row);
         }
-
-        for part in touched {
-            let Some(global_rows) = updated_rows.remove(&part) else {
+        for (part, global_rows) in changes {
+            if global_rows.is_empty() {
                 parts.remove(&part);
                 continue;
-            };
-            let index = match self.parts.get(&part) {
+            }
+            let index = match parts.get(&part) {
                 Some(old)
                     if old.index.rows.len() == global_rows.len()
                         && old.index.rows.iter().zip(&global_rows).all(|(old, row)| {
@@ -173,36 +180,6 @@ impl TextDocument {
                 )),
             };
             parts.insert(part, Arc::new(PartPlacement { global_rows, index }));
-        }
-
-        Self {
-            rows,
-            row_parts,
-            parts,
-        }
-    }
-
-    fn assemble(rows: Vec<Arc<DocumentRow>>) -> Self {
-        let mut grouped = HashMap::<u64, Vec<usize>>::new();
-        let mut row_parts = Vec::with_capacity(rows.len());
-        for (row, line) in rows.iter().enumerate() {
-            let part = grouped.entry(line.part).or_default();
-            row_parts.push((line.part, part.len()));
-            part.push(row);
-        }
-        let parts = grouped
-            .into_iter()
-            .map(|(part, global_rows)| {
-                let index = Arc::new(PartIndex::new(
-                    global_rows.iter().map(|row| rows[*row].clone()).collect(),
-                ));
-                (part, Arc::new(PartPlacement { global_rows, index }))
-            })
-            .collect();
-        Self {
-            rows,
-            row_parts,
-            parts,
         }
     }
 
@@ -344,6 +321,57 @@ mod tests {
                 .unwrap()
                 .ends_with("tail appended")
         );
+    }
+
+    #[test]
+    fn suffix_edits_match_full_layout_for_interleaved_and_removed_parts() {
+        let rows = |parts: &[u64]| {
+            parts
+                .iter()
+                .map(|&part| DocumentRow {
+                    part,
+                    text: format!("行 {part}"),
+                })
+                .collect::<Vec<_>>()
+        };
+        let original = TextDocument::new(rows(&[1, 2, 1, 3]));
+        for keep in 0..=4 {
+            let mut all = original.rows()[..keep]
+                .iter()
+                .map(|row| row.as_ref().clone())
+                .collect::<Vec<_>>();
+            all.extend(rows(&[2, 4, 1]));
+            let rebuilt = TextDocument::new(all);
+            let updated = original.with_suffix(keep, rows(&[2, 4, 1]));
+            assert_eq!(updated.row_parts, rebuilt.row_parts);
+            assert_eq!(updated.parts.len(), rebuilt.parts.len());
+            for row in 0..rebuilt.rows().len() {
+                let anchor = rebuilt.anchor(row, 0).unwrap();
+                assert_eq!(updated.locate(anchor), rebuilt.locate(anchor));
+            }
+        }
+    }
+
+    #[test]
+    fn repeated_suffix_replacement_preserves_snapshots_and_removes_stale_parts() {
+        let mut current = Arc::new(doc(&["first", "second"]));
+        let old = Arc::clone(&current);
+        let row = |part| DocumentRow {
+            part,
+            text: "中文".into(),
+        };
+        Arc::make_mut(&mut current).replace_suffix(1, vec![row(9)]);
+        assert_eq!(old.rows()[1].text, "second");
+        let removed = current.anchor(1, 0).unwrap();
+        let storage = current.rows().as_ptr();
+        Arc::make_mut(&mut current).replace_suffix(1, vec![row(7)]);
+        assert_eq!(current.rows().as_ptr(), storage);
+        assert_eq!(current.locate(removed), None);
+        let anchor = current.anchor(1, 1).unwrap();
+        assert_eq!(current.locate(anchor), Some((1, 0, 2)));
+        Arc::make_mut(&mut current).replace_suffix(0, vec![]);
+        assert!(current.parts.is_empty());
+        assert!(current.rows().is_empty());
     }
 
     #[test]

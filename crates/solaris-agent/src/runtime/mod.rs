@@ -158,10 +158,7 @@ impl Runtime {
             ));
         }
         let id = agent.session_id();
-        if let Some(session) = sessions
-            .values()
-            .find(|session| session.snapshot().session_id == id)
-        {
+        if let Some(session) = Self::find(&sessions, &id) {
             return Ok(session.clone());
         }
         agent.install_jobs(self.jobs.clone())?;
@@ -169,24 +166,35 @@ impl Runtime {
         sessions.insert(id, session.clone());
         Ok(session)
     }
+    fn find<'a>(
+        sessions: &'a std::collections::HashMap<String, SessionRuntime>,
+        id: &str,
+    ) -> Option<&'a SessionRuntime> {
+        // Attaching a journal after open changes the visible ID while the
+        // registry retains the original key. Avoid cloning full snapshots.
+        sessions
+            .get(id)
+            .filter(|session| session.has_id(id))
+            .or_else(|| sessions.values().find(|session| session.has_id(id)))
+    }
+
     pub fn session(&self, id: &str) -> Option<SessionRuntime> {
-        self.sessions
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .values()
-            .find(|session| session.snapshot().session_id == id)
-            .cloned()
+        let sessions = self.sessions.lock().unwrap_or_else(|p| p.into_inner());
+        Self::find(&sessions, id).cloned()
     }
     /// Stop and remove a loaded session from this runtime, releasing its lease
     /// and in-memory event buffer.
     pub fn close(&self, id: &str) -> bool {
         let removed = {
             let mut sessions = self.sessions.lock().unwrap_or_else(|p| p.into_inner());
-            let key = sessions
-                .iter()
-                .find(|(key, session)| key.as_str() == id || session.snapshot().session_id == id)
-                .map(|(key, _)| key.clone());
-            key.and_then(|key| sessions.remove(&key))
+            sessions.remove(id).or_else(|| {
+                let key = sessions
+                    .iter()
+                    .find(|(_, session)| session.has_id(id))?
+                    .0
+                    .clone();
+                sessions.remove(&key)
+            })
         };
         if let Some(session) = removed {
             session.shutdown();
@@ -267,6 +275,15 @@ impl SessionRuntime {
             }),
         }
     }
+    fn has_id(&self, id: &str) -> bool {
+        self.core
+            .snapshot
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .session_id
+            == id
+    }
+
     fn view(&self) -> Arc<crate::Agent> {
         Arc::clone(&self.core.view.read().unwrap_or_else(|p| p.into_inner()))
     }
@@ -816,8 +833,8 @@ mod tests {
             ))
         }
     }
-    fn runtime() -> SessionRuntime {
-        SessionRuntime::new(crate::Agent::new(
+    fn fixture_agent() -> crate::Agent {
+        crate::Agent::new(
             crate::ConnectionConfig {
                 backend: Arc::new(Connector),
                 model: "fixture".into(),
@@ -827,8 +844,31 @@ mod tests {
             },
             Arc::new(crate::ToolRegistry::with_tools(Vec::new())),
             crate::AgentOptions::default().with_subagents(false),
-        ))
+        )
     }
+    fn runtime() -> SessionRuntime {
+        SessionRuntime::new(fixture_agent())
+    }
+
+    #[test]
+    fn journal_attachment_changes_the_visible_id_and_close_releases_the_lease() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::SessionStore::open(&dir.path().join("sessions.sqlite")).unwrap();
+        let owner = Runtime::default();
+        let session = owner.open(fixture_agent()).unwrap();
+        let original = session.snapshot().session_id;
+        assert!(owner.session(&original).is_some());
+        let journal = store.create(dir.path(), "fixture", None).unwrap();
+        let id = journal.id().to_owned();
+        session.attach_journal(journal).unwrap();
+        assert!(owner.session(&original).is_none());
+        assert!(owner.session(&id).is_some());
+        drop(session);
+        assert!(owner.close(&id));
+        assert!(!owner.close(&id));
+        assert!(store.resume(&id).is_ok());
+    }
+
     async fn collect(stream: RuntimeEventStream) -> Vec<RuntimeEvent> {
         tokio::time::timeout(std::time::Duration::from_secs(3), stream.collect())
             .await

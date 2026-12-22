@@ -85,6 +85,7 @@ impl TranscriptContainer {
             return;
         }
 
+        selection.borrow_mut().release_document();
         let lines = self
             .view
             .lines_with_optional_welcome(session, area, theme, spinner, welcome);
@@ -107,5 +108,53 @@ impl TranscriptContainer {
         selection
             .borrow_mut()
             .set_document(area, session.scroll, self.view.document());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tui::state::Turn;
+    use solaris_tui::selection::Selection;
+    use std::sync::Arc;
+
+    #[test]
+    fn streaming_reuses_the_viewport_document_until_a_reader_keeps_a_snapshot() {
+        let mut pane = TranscriptContainer::new();
+        let mut session = SessionState::new();
+        session.turns.push(Turn {
+            prompt: "history".into(),
+            complete: true,
+            ..Default::default()
+        });
+        session.turns.push(Turn {
+            prompt: "next".into(),
+            ..Default::default()
+        });
+        let selection = Selection::handle();
+        let area = Rect::new(0, 0, 80, 24);
+        let mut render = |pane: &mut TranscriptContainer, chunk: &str| {
+            session.active_turn_mut().unwrap().push_text(chunk);
+            session.bump();
+            pane.render(
+                &mut Buffer::empty(area),
+                area,
+                &mut session,
+                &Theme::dark(),
+                None,
+                None,
+                &selection,
+            );
+        };
+        render(&mut pane, "alpha");
+        let first = Arc::as_ptr(&pane.view.document());
+        render(&mut pane, " beta");
+        let snapshot = pane.view.document();
+        assert_eq!(Arc::as_ptr(&snapshot), first);
+        render(&mut pane, " gamma");
+        let current = pane.view.document();
+        assert!(!Arc::ptr_eq(&snapshot, &current));
+        assert!(!snapshot.rows().iter().any(|row| row.text.contains("gamma")));
+        assert!(current.rows().iter().any(|row| row.text.contains("gamma")));
     }
 }

@@ -5,13 +5,10 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use serde_json::{Value, json};
 
-use crate::path_utils;
+use super::search::{Results, Search, search_output};
 use crate::runner::CommandRunner;
-use crate::tool::{
-    Tool, ToolContext, ToolOutput, optional_bool_arg, optional_count_arg, optional_string_arg,
-    string_arg,
-};
-use crate::truncate::{Limits, head};
+use crate::tool::{Tool, ToolContext, ToolOutput};
+use crate::truncate::Limits;
 
 /// Most matches one search returns.
 const DEFAULT_LIMIT: usize = 100;
@@ -99,62 +96,18 @@ impl Tool for GrepTool {
     }
 
     async fn run(&self, input: Value, ctx: &ToolContext) -> ToolOutput {
-        let pattern = match string_arg(&input, "pattern") {
-            Ok(pattern) => pattern,
+        let Results {
+            pattern,
+            path: search_path,
+            limit,
+            output,
+        } = match Search::Contents
+            .execute(&input, self.default_limit, self.runner.as_ref(), ctx)
+            .await
+        {
+            Ok(results) => results,
             Err(error) => return error,
         };
-        let search_path = match optional_string_arg(&input, "path") {
-            Ok(path) => path.unwrap_or_else(|| ".".to_string()),
-            Err(error) => return error,
-        };
-        let glob = match optional_string_arg(&input, "glob") {
-            Ok(glob) => glob,
-            Err(error) => return error,
-        };
-        let ignore_case = match optional_bool_arg(&input, "ignoreCase") {
-            Ok(flag) => flag.unwrap_or(false),
-            Err(error) => return error,
-        };
-        let literal = match optional_bool_arg(&input, "literal") {
-            Ok(flag) => flag.unwrap_or(false),
-            Err(error) => return error,
-        };
-        let context = match input.get("context") {
-            None | Some(Value::Null) => 0,
-            Some(Value::Number(value)) => match value.as_u64() {
-                Some(count) => usize::try_from(count).unwrap_or(usize::MAX),
-                None => return ToolOutput::error("`context` must be a non-negative integer"),
-            },
-            Some(_) => return ToolOutput::error("`context` must be a non-negative integer"),
-        };
-        let limit = match optional_count_arg(&input, "limit") {
-            Ok(limit) => limit.unwrap_or(self.default_limit),
-            Err(error) => return error,
-        };
-
-        let absolute = path_utils::resolve(&ctx.cwd, &search_path);
-        if !path_utils::exists(&absolute).await {
-            return ToolOutput::error(format!("{search_path} does not exist"));
-        }
-
-        let args = ripgrep_args(
-            &pattern,
-            &search_path,
-            glob.as_deref(),
-            ignore_case,
-            literal,
-            context,
-        );
-        let output = match self.runner.run("rg", &args, ctx).await {
-            Ok(output) => output,
-            Err(error) => return ToolOutput::error(error),
-        };
-
-        // Ripgrep exits 1 when nothing matched, which is an answer rather than a
-        // failure; anything else is a real problem, usually a bad pattern.
-        if !output.succeeded() && output.code != Some(1) {
-            return ToolOutput::error(format!("ripgrep failed: {}", output.failure_message()));
-        }
 
         let (matches, capped) = parse_ripgrep(&output.stdout, limit);
         if matches.is_empty() {
@@ -166,70 +119,13 @@ impl Tool for GrepTool {
             return ToolOutput::ok(format!("no matches for `{pattern}` in {search_path}"));
         }
 
-        let listing = matches.join("\n");
-        let truncation = head(&listing, self.limits);
-
-        let mut notices = Vec::new();
-        if capped {
-            notices.push(format!(
-                "stopped at {limit} matches; raise `limit` for more"
-            ));
-        }
-        if output.truncated {
-            notices.push(
-                "search output truncated at the 2 MiB capture limit; narrow the query".to_string(),
-            );
-        }
-        if let Some(notice) = truncation.notice(self.limits) {
-            notices.push(notice);
-        }
-
-        let mut text = truncation.content;
-        if !notices.is_empty() {
-            text.push_str(&format!("\n\n[{}]", notices.join(". ")));
-        }
-        ToolOutput::ok(text)
+        search_output(
+            &matches.join("\n"),
+            self.limits,
+            capped.then(|| format!("stopped at {limit} matches; raise `limit` for more")),
+            output.truncated,
+        )
     }
-}
-
-/// The ripgrep invocation for one search.
-///
-/// `--hidden` includes dotfiles but leaves `.gitignore` in force, which is what
-/// a person means by "search the project".
-fn ripgrep_args(
-    pattern: &str,
-    search_path: &str,
-    glob: Option<&str>,
-    ignore_case: bool,
-    literal: bool,
-    context: usize,
-) -> Vec<String> {
-    let mut args = vec![
-        "--json".to_string(),
-        "--line-number".to_string(),
-        "--color=never".to_string(),
-        "--hidden".to_string(),
-        "--no-require-git".to_string(),
-        "--glob=!.git".to_string(),
-    ];
-    if ignore_case {
-        args.push("--ignore-case".to_string());
-    }
-    if literal {
-        args.push("--fixed-strings".to_string());
-    }
-    if let Some(glob) = glob {
-        args.push(format!("--glob={glob}"));
-    }
-    if context > 0 {
-        args.push("--context".to_string());
-        args.push(context.to_string());
-    }
-    // `--` so a pattern that starts with `-` is still a pattern.
-    args.push("--".to_string());
-    args.push(pattern.to_string());
-    args.push(search_path.to_string());
-    args
 }
 
 /// Turn ripgrep's JSON events into `path:line: text` lines.
@@ -277,6 +173,7 @@ mod tests {
     use super::*;
     use crate::runner::CommandOutput;
     use crate::runner::tests::StubRunner;
+    use crate::tools::search::ripgrep_args;
     use crate::tools::test_dir;
     use std::path::Path;
 

@@ -3,6 +3,7 @@ use std::collections::BTreeMap;
 
 use ratatui::style::Style;
 use ratatui::text::Line;
+use serde::Deserialize;
 use solaris_tui::components::markdown::{MarkdownStyle, render_markdown};
 use solaris_tui::components::{
     Collapsible, CollapsibleStatus, CollapsibleStyles, SubagentSummaryStatus,
@@ -118,10 +119,9 @@ pub(super) fn shell_view(
 
 fn question_display_text(result: &solaris_agent::ToolResult) -> Option<String> {
     let data = &result.metadata.details["question"];
-    let questions: Vec<solaris_agent::Question> =
-        serde_json::from_value(data["questions"].clone()).ok()?;
+    let questions: Vec<solaris_agent::Question> = Vec::deserialize(&data["questions"]).ok()?;
     let response: solaris_agent::QuestionResponse =
-        serde_json::from_value(data["response"].clone()).ok()?;
+        solaris_agent::QuestionResponse::deserialize(&data["response"]).ok()?;
     Some(match response {
         solaris_agent::QuestionResponse::Dismissed => "Question dismissed by the user.".into(),
         solaris_agent::QuestionResponse::Answered { answers } => questions
@@ -135,11 +135,11 @@ fn question_display_text(result: &solaris_agent::ToolResult) -> Option<String> {
                         q.options
                             .iter()
                             .find(|o| &o.id == id)
-                            .map(|o| o.label.clone())
+                            .map(|o| o.label.as_str())
                     })
                     .collect::<Vec<_>>();
                 if let Some(custom) = answer.and_then(|a| a.custom.as_ref()) {
-                    labels.push(custom.clone());
+                    labels.push(custom);
                 }
                 format!("{} → {}", q.question, labels.join(", "))
             })
@@ -383,4 +383,29 @@ fn tool_step_title(step: &ToolStep, question_summary: Option<&str>) -> String {
         detail.push_str(&format!("  ·  {elapsed}ms"));
     }
     format!("{} {}", single_line(label), single_line(&detail))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::question_display_text;
+    use serde_json::json;
+    use solaris_agent::{ToolCall, ToolResult};
+
+    #[test]
+    fn question_summary_preserves_selection_order_and_appends_custom_text() {
+        let call = ToolCall::new("id", "question", json!({}));
+        let mut result = ToolResult::ok(&call, "");
+        result.metadata.details = json!({"question": {
+            "questions": [{"id":"q", "header":"Tools", "question":"Which?", "multiple":true,
+                "options":[{"id":"a","label":"Alpha","description":""},
+                           {"id":"b","label":"Beta","description":""}]}],
+            "response":{"status":"answered","answers":[
+                {"question_id":"q","selected":["b","a"],"custom":"其他"}
+            ]}
+        }});
+        assert_eq!(
+            question_display_text(&result).as_deref(),
+            Some("Which? → Beta, Alpha, 其他")
+        );
+    }
 }

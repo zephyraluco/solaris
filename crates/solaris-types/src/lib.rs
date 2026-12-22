@@ -97,7 +97,7 @@ pub struct ContextUsage {
 }
 
 mod tool;
-pub use tool::{ToolCall, ToolResult, ToolSpec};
+pub use tool::{ToolCall, ToolOutput, ToolResult, ToolSpec};
 
 mod question;
 pub use question::{Question, QuestionAnswer, QuestionOption, QuestionRequest, QuestionResponse};

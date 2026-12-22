@@ -38,7 +38,6 @@ struct Phase {
     totals: crate::UsageTotals,
     request: Option<RequestSnapshot>,
     text: String,
-    input_tokens: u32,
     sequential: Option<Arc<tokio::sync::Semaphore>>,
     calls: std::collections::HashMap<rig_core::effect::EffectId, ToolCall>,
 }
@@ -119,12 +118,12 @@ impl AgentHook for Policy {
         } else {
             self.runner.request_header()
         };
-        let mut messages = event.history.to_vec();
-        messages.push(Arc::new(event.prompt.clone()));
-        let mut context = self
-            .runner
-            .conversation
-            .publish_projection(&messages, &header, false);
+        let prompt = Arc::new(event.prompt.clone());
+        let messages = event.history.iter().chain(std::iter::once(&prompt));
+        let mut context =
+            self.runner
+                .conversation
+                .publish_projection(messages.clone(), &header, false);
         context.window = self
             .runner
             .inner
@@ -150,12 +149,7 @@ impl AgentHook for Policy {
             let _ = self.tx.send(AgentEvent::ContextUsageUpdated { context });
             let mut phase = self.phase.lock().unwrap_or_else(|p| p.into_inner());
             phase.boundary = Some(boundary);
-            phase.checkpoint = Some(
-                messages
-                    .iter()
-                    .map(|message| message.as_ref().clone())
-                    .collect(),
-            );
+            phase.checkpoint = Some(messages.map(|message| message.as_ref().clone()).collect());
             return CompletionCallAction::stop(PHASE_BOUNDARY);
         }
         // Resolve exactly once, before projecting the request. The same client
@@ -176,7 +170,7 @@ impl AgentHook for Policy {
         let context = self
             .runner
             .conversation
-            .publish_projection(&messages, &header, true);
+            .publish_projection(messages, &header, true);
         let _ = self.tx.send(AgentEvent::ContextUsageUpdated {
             context: solaris_backend::ContextUsage {
                 window: capabilities
@@ -185,12 +179,8 @@ impl AgentHook for Policy {
                 ..context
             },
         });
-        let patch = RequestPatch::new().active_tools(
-            header
-                .tools
-                .iter()
-                .map(|tool| tool.name.as_str().to_owned()),
-        );
+        let patch =
+            RequestPatch::new().active_tools(header.tools().map(|tool| tool.name.to_string()));
         CompletionCallAction::patch(if final_step {
             patch
                 .preamble(report_prompt)
@@ -277,11 +267,18 @@ impl AgentHook for Policy {
     }
     async fn on_outcome(&self, _: &HookContext, event: OutcomeEvent<'_>) -> OutcomeAction {
         if let Some(response) = event.completion() {
+            let EffectKind::Completion { request, .. } = event.kind else {
+                return OutcomeAction::replace(Err(failure("missing completion request")));
+            };
+            // Only walk the final, patched request when the provider omitted usage.
+            let measured = crate::context::estimate::usage(
+                || crate::context::estimate::request_tokens(request),
+                response,
+            );
             let mut phase = self.phase.lock().unwrap_or_else(|p| p.into_inner());
             let Some(request) = &phase.request else {
                 return OutcomeAction::replace(Err(failure("model connection was not prepared")));
             };
-            let measured = crate::context::estimate::usage(phase.input_tokens, response);
             match request.client.settle(measured, response.usage.cost) {
                 Ok(_) => {}
                 Err(error) => return OutcomeAction::replace(Err(failure(error))),
@@ -356,7 +353,7 @@ impl Serve for Policy {
         }
     }
     async fn serve(&self, kind: EffectKind, dispatch: Dispatch) -> Reply {
-        let EffectKind::Completion { request, .. } = &kind else {
+        let EffectKind::Completion { .. } = &kind else {
             return Reply::Outcome(Err(failure("expected model request")));
         };
         if let Some(error) = self.runner.conversation.error() {
@@ -371,10 +368,6 @@ impl Serve for Policy {
         self.runner
             .model_steps
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        self.phase
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .input_tokens = crate::context::estimate::request_tokens(request);
         let client = self
             .phase
             .lock()

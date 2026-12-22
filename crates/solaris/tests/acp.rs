@@ -151,10 +151,16 @@ fn acp_streams_turns_and_replays_the_saved_session_on_reopen() {
                 .any(|frame| frame["params"]["update"]["content"]["text"] == reply)
         );
     }
-    peer.close();
-    let mut restored = AcpProcess::start(dir.path(), &endpoint, &[]);
     let other_cwd = dir.path().join("other workspace");
     std::fs::create_dir(&other_cwd).unwrap();
+    peer.send(json!({"id":7,"method":"session/load","params":{"sessionId":id,"cwd":other_cwd,"mcpServers":[]}}));
+    let (rejected, updates) = peer.response(7);
+    assert_eq!(rejected["error"]["code"], -32602);
+    assert!(updates.is_empty(), "must not replay a different workspace");
+    peer.send(json!({"id":8,"method":"session/load","params":{"sessionId":id,"cwd":cwd.join("."),"mcpServers":[]}}));
+    assert!(peer.response(8).0.get("result").is_some());
+    peer.close();
+    let mut restored = AcpProcess::start(dir.path(), &endpoint, &[]);
     restored.send(json!({"id":6,"method":"session/load","params":{"sessionId":id,"cwd":other_cwd,"mcpServers":[]}}));
     let (rejected, updates) = restored.response(6);
     assert_eq!(rejected["error"]["code"], -32602, "{rejected}");

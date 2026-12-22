@@ -3,14 +3,13 @@ mod adapter;
 mod config;
 mod transport;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
 use futures::future::join_all;
 use rmcp::{RoleClient, service::RunningService};
-use serde_json::Value;
 use solaris_tools::Tool;
 
 use adapter::{McpTool, ProtocolOperation, ProtocolTool};
@@ -23,6 +22,22 @@ struct ServerOutcome {
     status: ServerStatus,
     service: Option<Arc<RunningService<RoleClient, ()>>>,
     tools: Vec<Arc<dyn Tool>>,
+}
+
+impl ServerOutcome {
+    // Only static diagnostics: server errors can contain authorization headers or URLs.
+    fn failed(name: String, message: &'static str) -> Self {
+        Self {
+            status: ServerStatus {
+                name,
+                connected: false,
+                tools: 0,
+                message: message.into(),
+            },
+            service: None,
+            tools: Vec::new(),
+        }
+    }
 }
 
 /// Owns connections and discovered adapters without registering tools.
@@ -58,12 +73,39 @@ impl McpManager {
         )
         .await;
 
+        Self::from_outcomes(outcomes)
+    }
+
+    fn from_outcomes(outcomes: Vec<ServerOutcome>) -> Self {
+        // Distinct server/tool pairs can produce the same public name when
+        // either contains "__". Never let registration order choose a winner.
+        let mut seen = HashSet::new();
+        let mut ambiguous = HashSet::new();
+        for tool in outcomes.iter().flat_map(|outcome| &outcome.tools) {
+            if !seen.insert(tool.name()) {
+                ambiguous.insert(tool.name().to_owned());
+            }
+        }
         let mut manager = Self {
             services: Vec::new(),
             status: Vec::with_capacity(outcomes.len()),
             tools: Vec::new(),
         };
-        for outcome in outcomes {
+        for mut outcome in outcomes {
+            if !ambiguous.is_empty() {
+                let before = outcome.tools.len();
+                outcome
+                    .tools
+                    .retain(|tool| !ambiguous.contains(tool.name()));
+                let skipped = before - outcome.tools.len();
+                if skipped > 0 {
+                    outcome.status.tools = outcome.tools.len();
+                    outcome
+                        .status
+                        .message
+                        .push_str(&format!(" ({skipped} ambiguous tool name(s) skipped)"));
+                }
+            }
             manager.status.push(outcome.status);
             if let Some(service) = outcome.service {
                 manager.services.push(service);
@@ -72,63 +114,29 @@ impl McpManager {
         }
         manager
     }
-
-    #[cfg(test)]
-    async fn discover(
-        &mut self,
-        name: String,
-        service: Arc<RunningService<RoleClient, ()>>,
-        trusted_read_only: BTreeSet<String>,
-    ) {
-        let outcome = discover_server(name, service, trusted_read_only).await;
-        self.status.push(outcome.status);
-        if let Some(service) = outcome.service {
-            self.services.push(service);
-        }
-        self.tools.extend(outcome.tools);
-    }
 }
 
-async fn connect_and_discover(name: String, server: ServerConfig, cwd: &Path) -> ServerOutcome {
+async fn connect_and_discover(name: String, mut server: ServerConfig, cwd: &Path) -> ServerOutcome {
     if !valid_name(&name) {
-        return ServerOutcome {
-            status: ServerStatus {
-                name,
-                connected: false,
-                tools: 0,
-                message: "invalid server name".into(),
-            },
-            service: None,
-            tools: Vec::new(),
-        };
+        return ServerOutcome::failed(name, "invalid server name");
     }
-    let trusted_read_only = match &server {
+    let trusted_read_only = match &mut server {
         ServerConfig::Stdio {
             read_only_tools, ..
         }
         | ServerConfig::Http {
             read_only_tools, ..
-        } => read_only_tools.clone(),
+        } => std::mem::take(read_only_tools),
         ServerConfig::ClientStdio { .. } | ServerConfig::ClientHttp { .. } => BTreeSet::new(),
     };
     let service =
         match tokio::time::timeout(Duration::from_secs(15), connect_server(server, cwd)).await {
             Ok(Ok(service)) => Arc::new(service),
-            // Server errors may contain authorization headers or URLs. Keep
-            // diagnostics categorical; never echo a remote error verbatim.
             _ => {
-                return ServerOutcome {
-                    status: ServerStatus {
-                        name,
-                        connected: false,
-                        tools: 0,
-                        message:
-                            "connection failed or timed out; check server configuration and access"
-                                .into(),
-                    },
-                    service: None,
-                    tools: Vec::new(),
-                };
+                return ServerOutcome::failed(
+                    name,
+                    "connection failed or timed out; check server configuration and access",
+                );
             }
         };
     discover_server(name, service, trusted_read_only).await
@@ -141,79 +149,37 @@ async fn discover_server(
 ) -> ServerOutcome {
     let tools = match tokio::time::timeout(Duration::from_secs(15), discover_tools(&service)).await
     {
-        Ok(Ok(tools)) if tools.len() <= 512 => tools,
+        Ok(Ok(tools)) => tools,
         _ => {
-            return ServerOutcome {
-                status: ServerStatus {
-                    name,
-                    connected: false,
-                    tools: 0,
-                    message: "tool discovery failed, timed out, or exceeded 512 tools".into(),
-                },
-                service: None,
-                tools: Vec::new(),
-            };
+            return ServerOutcome::failed(
+                name,
+                "tool discovery failed, timed out, or exceeded 512 tools",
+            );
         }
     };
-    let mut adapters: Vec<Arc<dyn Tool>> = Vec::new();
-    let mut skipped = 0usize;
-    for tool in tools {
-        if !valid_name(&tool.name) {
-            skipped += 1;
-            continue;
-        }
-        let registered = format!("mcp__{name}__{}", tool.name);
-        let read_only = trusted_read_only.contains(tool.name.as_ref());
-        let mut description = tool.description.unwrap_or_default().into_owned();
-        if description.len() > 4096 {
-            description.truncate(description.floor_char_boundary(4096));
-            description.push('…');
-        }
-        let mut schema = tool.input_schema.as_ref().clone();
-        schema
-            .entry("type".to_string())
-            .or_insert_with(|| Value::String("object".to_string()));
-        schema
-            .entry("properties".to_string())
-            .or_insert_with(|| Value::Object(serde_json::Map::new()));
-        // Remote annotations are hints, not a permission grant. Read-only
-        // mode requires an explicit local allowlist.
-        adapters.push(Arc::new(McpTool {
-            name: registered,
-            remote: tool.name.to_string(),
-            description,
-            schema: Value::Object(schema),
-            service: Arc::clone(&service),
-            read_only,
-        }));
-    }
-    let capabilities = service.peer_info().map(|info| info.capabilities.clone());
-    if capabilities
-        .as_ref()
-        .is_some_and(|cap| cap.resources.is_some())
-    {
-        for operation in [
-            ProtocolOperation::ListResources,
-            ProtocolOperation::ListResourceTemplates,
-            ProtocolOperation::ReadResource,
-        ] {
+    let advertised = tools.len();
+    let mut adapters: Vec<Arc<dyn Tool>> = tools
+        .into_iter()
+        .filter_map(|tool| McpTool::from_remote(&name, tool, &trusted_read_only, &service))
+        .map(|tool| Arc::new(tool) as Arc<dyn Tool>)
+        .collect();
+    let skipped = advertised - adapters.len();
+    if let Some(info) = service.peer_info() {
+        let mut add = |operation| {
             adapters.push(Arc::new(ProtocolTool::new(
                 &name,
                 operation,
                 Arc::clone(&service),
             )));
+        };
+        if info.capabilities.resources.is_some() {
+            add(ProtocolOperation::ListResources);
+            add(ProtocolOperation::ListResourceTemplates);
+            add(ProtocolOperation::ReadResource);
         }
-    }
-    if capabilities
-        .as_ref()
-        .is_some_and(|cap| cap.prompts.is_some())
-    {
-        for operation in [ProtocolOperation::ListPrompts, ProtocolOperation::GetPrompt] {
-            adapters.push(Arc::new(ProtocolTool::new(
-                &name,
-                operation,
-                Arc::clone(&service),
-            )));
+        if info.capabilities.prompts.is_some() {
+            add(ProtocolOperation::ListPrompts);
+            add(ProtocolOperation::GetPrompt);
         }
     }
     let count = adapters.len();
@@ -239,7 +205,7 @@ mod tests {
     use super::*;
     use crate::adapter::tool_output;
     use rmcp::ServiceExt;
-    use serde_json::json;
+    use serde_json::{Value, json};
     use solaris_tools::{ToolContext, ToolOutput};
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
@@ -405,14 +371,9 @@ mod tests {
     #[tokio::test]
     async fn application_registers_discovered_tools_and_keeps_connections_alive() {
         let (service, server) = fixture().await;
-        let mut manager = McpManager {
-            services: Vec::new(),
-            status: Vec::new(),
-            tools: Vec::new(),
-        };
-        manager
-            .discover("fixture".into(), service, BTreeSet::from(["echo".into()]))
-            .await;
+        let outcome =
+            discover_server("fixture".into(), service, BTreeSet::from(["echo".into()])).await;
+        let manager = McpManager::from_outcomes(vec![outcome]);
         assert!(manager.status[0].connected);
         // One remote tool, three resource operations and two prompt operations.
         assert_eq!(manager.status[0].tools, 6);
@@ -445,18 +406,57 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn ambiguous_tools_are_excluded_without_losing_other_adapters() {
+        let (service, server) = fixture().await;
+        let mut first = discover_server("a".into(), Arc::clone(&service), BTreeSet::new()).await;
+        let second = discover_server("a__b".into(), Arc::clone(&service), BTreeSet::new()).await;
+        let mut remote = discover_tools(&service).await.unwrap().remove(0);
+        remote.name = "b__echo".into();
+        let collision = McpTool::from_remote("a", remote, &BTreeSet::new(), &service).unwrap();
+        first.tools.push(Arc::new(collision));
+        first.status.tools = first.tools.len();
+        let mut manager = McpManager::from_outcomes(vec![first, second]);
+        assert_eq!(manager.status[0].tools, 6);
+        assert_eq!(manager.status[1].tools, 5);
+        assert!(
+            manager
+                .status
+                .iter()
+                .all(|status| status.message.contains("ambiguous"))
+        );
+        assert!(
+            manager
+                .tools()
+                .iter()
+                .all(|tool| tool.name() != "mcp__a__b__echo")
+        );
+        assert!(
+            manager
+                .tools()
+                .iter()
+                .any(|tool| tool.name() == "mcp__a__echo")
+        );
+        manager.shutdown();
+        assert!(manager.tools().is_empty());
+        assert!(service.is_closed());
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn official_client_discovers_and_calls_tools_over_json_rpc() {
         let (service, server) = fixture().await;
         let tools = discover_tools(&service).await.expect("discover");
         assert_eq!(tools[0].name, "echo");
-        let tool = McpTool {
-            name: "mcp__fixture__echo".into(),
-            remote: "echo".into(),
-            description: "Echo text".into(),
-            schema: json!({"type":"object"}),
-            service,
-            read_only: false,
-        };
+        let tool = McpTool::from_remote(
+            "fixture",
+            tools.into_iter().next().unwrap(),
+            &BTreeSet::new(),
+            &service,
+        )
+        .expect("valid tool");
+        assert!(!tool.is_read_only());
+        assert_eq!(tool.parameters()["type"], "object");
+        assert!(tool.parameters()["properties"].is_object());
         let output = tool
             .run(
                 json!({"text":"中文 echo"}),

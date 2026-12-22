@@ -123,6 +123,12 @@ impl Selection {
         }
     }
 
+    /// Release the previous frame's layout before rendering. Semantic anchors
+    /// survive and will be projected onto the newly registered document.
+    pub fn release_document(&mut self) {
+        self.document = None;
+    }
+
     /// Register an immutable layout shared by the application cache.
     pub fn set_document(&mut self, area: Rect, offset: usize, document: Arc<TextDocument>) {
         self.document = Some((area, offset, document));

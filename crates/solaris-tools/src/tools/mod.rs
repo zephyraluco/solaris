@@ -8,6 +8,9 @@ pub mod read;
 pub mod shell;
 pub mod write;
 
+mod mutation;
+mod search;
+
 /// A fresh directory under the system temp dir for one test.
 ///
 /// Each call gets its own name, so tests never share a file and can run in

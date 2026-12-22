@@ -8,7 +8,7 @@ mod sessions;
 mod startup;
 mod terminal;
 
-use std::sync::Arc;
+use crate::session_mcp::SessionMcp;
 
 use anyhow::Result;
 use clap::Parser;
@@ -37,25 +37,15 @@ pub(crate) fn run() -> Result<()> {
     let runtime = tokio::runtime::Runtime::new()?;
     let _guard = runtime.enter();
     let mcp_config = startup.mcp_config(&args)?;
-    let mcp = runtime.block_on(solaris_mcp::McpManager::connect(
-        mcp_config,
-        &startup.resource_paths.cwd,
-    ));
-    for tool in mcp.tools() {
-        startup.registry.add(Arc::clone(tool));
-    }
+    let mcp = runtime.block_on(SessionMcp::connect(mcp_config, &startup.resource_paths.cwd));
     if args.mcp_status {
-        println!("{}", serde_json::to_string_pretty(&mcp.status)?);
-        if mcp.status.iter().any(|server| !server.connected) {
+        println!("{}", serde_json::to_string_pretty(mcp.status())?);
+        if mcp.status().iter().any(|server| !server.connected) {
             anyhow::bail!("one or more MCP servers failed");
         }
         return Ok(());
     }
-    for server in &mcp.status {
-        if !server.connected {
-            eprintln!("MCP {}: {}", server.name, server.message);
-        }
-    }
+    mcp.register(&mut startup.registry);
 
     for entry in startup.registry.unmatched(&startup.tools) {
         eprintln!(
@@ -74,12 +64,6 @@ pub(crate) fn run() -> Result<()> {
             ask_approval,
             journal,
         ),
-        None => terminal::run(
-            startup,
-            args.connection_overrides(),
-            execution,
-            ask_approval,
-            journal,
-        ),
+        None => terminal::run(startup, args.connection_overrides(), execution, journal),
     }
 }

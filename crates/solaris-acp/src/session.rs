@@ -3,17 +3,10 @@
 use agent_client_protocol::v1::schema::*;
 use agent_client_protocol::{Error, v1::ConnectionTo};
 use futures::StreamExt;
-use solaris::application::{
-    execution::{requires_approval, with_approval},
-    history::{ConnectionOverrides, find_session},
-    session::{SessionTarget, build_agent, child_backend, open_journal},
-};
 use solaris_agent::{
-    AgentEvent, AgentOptions, Approval, ApprovalRequest, ChannelApprover, ExecutionSettings, Mode,
-    ResourcePaths, Runtime, RuntimeCommand, SessionRecord, SessionRuntime, SessionStore,
-    ToolRegistry, ToolSelection,
+    AgentEvent, Approval, ApprovalRequest, ChildBackendFactory, Mode, Runtime, RuntimeCommand,
+    SessionRecord, SessionRuntime,
 };
-use solaris_provider::{AuthStore, BackendOptions};
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
@@ -22,35 +15,22 @@ use std::{
 use tokio::sync::{Mutex, mpsc};
 
 use super::{input, questions};
+use crate::{PreparedSession, SessionFactory};
 
-pub(crate) struct Settings {
-    pub store: Arc<SessionStore>,
-    pub resources: ResourcePaths,
-    pub registry: ToolRegistry,
-    pub selection: ToolSelection,
-    pub execution: ExecutionSettings,
-    pub auth: AuthStore,
-    pub auth_path: Option<PathBuf>,
-    pub backend_options: BackendOptions,
-    pub model: String,
-    pub mode: Mode,
-    pub overrides: ConnectionOverrides,
-    pub confirm_tools: bool,
-    pub mcp: solaris_mcp::McpConfig,
-}
-
-pub(super) struct Server {
-    pub(super) settings: Settings,
+pub(super) struct Server<F> {
+    pub(super) factory: F,
+    pub(super) mcp: solaris_mcp::McpConfig,
     pub(super) runtime: Runtime,
     pub(super) sessions: Mutex<HashMap<String, Arc<Session>>>,
     pub(super) forms: std::sync::atomic::AtomicBool,
 }
 
 pub(super) struct Session {
-    _mcp: solaris_mcp::McpManager,
+    cwd: PathBuf,
+    _guard: Box<dyn Send + Sync>,
     pub(super) runtime: SessionRuntime,
     config: Mutex<Config>,
-    ask_mode: Arc<std::sync::atomic::AtomicBool>,
+    ask_mode: std::sync::atomic::AtomicBool,
     pub(super) operation: Arc<Mutex<()>>,
     pub(super) forms: bool,
 }
@@ -59,7 +39,7 @@ struct Config {
     mode: Mode,
     model: String,
     models: Vec<(String, String)>,
-    factory: Arc<dyn Fn(&str) -> solaris_provider::BackendChoice + Send + Sync>,
+    resolve: ChildBackendFactory,
 }
 
 impl Config {
@@ -68,7 +48,7 @@ impl Config {
             SessionConfigOption::select(
                 "mode",
                 "Mode",
-                mode_id(self.mode),
+                self.mode.id(),
                 vec![
                     SessionConfigSelectOption::new("default", "Default"),
                     SessionConfigSelectOption::new("plan", "Plan"),
@@ -96,10 +76,6 @@ impl Config {
     }
 }
 
-fn mode_id(mode: Mode) -> &'static str {
-    mode.id()
-}
-
 pub(super) fn invalid(message: impl ToString) -> Error {
     Error::invalid_params().data(message.to_string())
 }
@@ -110,7 +86,7 @@ pub(super) fn failure(message: impl ToString) -> Error {
 
 pub(super) type ClientConnection = ConnectionTo<agent_client_protocol::Client>;
 
-impl Server {
+impl<F: SessionFactory> Server<F> {
     pub(super) async fn session(&self, id: &SessionId) -> Result<Arc<Session>, Error> {
         self.sessions
             .lock()
@@ -134,9 +110,15 @@ impl Server {
         if !cwd.is_dir() {
             return Err(invalid("cwd must be a directory"));
         }
-        if let Some(id) = resume
-            && let Some(existing) = self.sessions.lock().await.get(id.0.as_ref()).cloned()
-        {
+        // Release the registry lock before replaying history or awaiting config.
+        let existing = match resume {
+            Some(id) => self.sessions.lock().await.get(id.0.as_ref()).cloned(),
+            None => None,
+        };
+        if let (Some(id), Some(existing)) = (resume, existing) {
+            if existing.cwd != cwd {
+                return Err(invalid("session not found in this directory"));
+            }
             let history = existing
                 .runtime
                 .journal()
@@ -149,128 +131,64 @@ impl Server {
             return Ok((id.clone(), options));
         }
 
-        let settings = &self.settings;
-        let mcp_config = input::merge_mcp(settings.mcp.clone(), mcp_servers)?;
-        let mut auth = settings.auth.clone();
-        let mut model = settings.model.clone();
-        let journal = if let Some(id) = resume {
-            let info = find_session(&settings.store, &cwd, id.0.as_ref())
-                .map_err(failure)?
-                .ok_or_else(|| invalid("session not found in this directory"))?;
-            settings.overrides.restore(info, &mut model, &mut auth);
-            Some(
-                open_journal(
-                    &settings.store,
-                    &cwd,
-                    &model,
-                    SessionTarget::Resume(id.0.as_ref()),
-                    None,
-                )
-                .map_err(failure)?,
-            )
-        } else {
-            None
-        };
-        let factory = Arc::new(solaris_provider::refreshing_backend_factory(
-            auth,
-            settings.auth_path.clone(),
-            settings.backend_options.clone(),
-        ));
-        let choice = factory(&model);
-        let mut models = choice.provider_id.as_deref().map_or_else(Vec::new, |id| {
-            settings.backend_options.configuration.models(id)
-        });
-        if !choice.model.is_empty() && !models.iter().any(|(id, _)| id == &choice.model) {
-            models.insert(0, (choice.model.clone(), choice.model.clone()));
-        }
-        let journal = match journal {
-            Some(journal) => journal,
-            None => open_journal(
-                &settings.store,
-                &cwd,
-                &choice.model,
-                SessionTarget::New,
-                None,
-            )
-            .map_err(failure)?,
-        };
-        let id = SessionId::new(journal.id());
-        let history = if resume.is_some() {
-            journal.history().map_err(failure)?.0
-        } else {
-            Vec::new()
-        };
-        let mut resources = settings.resources.clone();
-        resources.cwd.clone_from(&cwd);
-        let resources = resources.load().map_err(failure)?;
-        let mcp = solaris_mcp::McpManager::connect(mcp_config, &cwd).await;
-        let mut registry = settings.registry.clone();
-        for tool in mcp.tools() {
-            registry.add(Arc::clone(tool));
-        }
-        for status in &mcp.status {
-            if !status.connected {
-                eprintln!("MCP {}: {}", status.name, status.message);
-            }
-        }
-        let (approval_tx, approval_rx) = mpsc::unbounded_channel();
-        let mut options =
-            AgentOptions::in_directory(cwd).with_selection(settings.selection.clone());
-        // Always wire `ChannelApprover` so switching to `Mode::Ask` or having
-        // explicit `Ask` permission rules never falls back to silent `AlwaysApprove`.
-        options.approver = Arc::new(ChannelApprover::new(approval_tx));
-        options.execution = with_approval(settings.execution.clone(), settings.confirm_tools);
-        let always_ask = requires_approval(&options.execution, settings.confirm_tools);
-        let ask_mode = Arc::new(std::sync::atomic::AtomicBool::new(
-            settings.mode == Mode::Ask,
-        ));
-        options.questions = Some(Default::default());
-        let child_backend = factory.clone();
-        let config = Config {
-            mode: settings.mode,
-            model: choice.model.clone(),
+        let mcp = input::merge_mcp(self.mcp.clone(), mcp_servers)?;
+        let PreparedSession {
+            agent,
+            journal,
+            history,
+            mode,
+            model,
             models,
-            factory,
+            resolve,
+            approvals: approval_rx,
+            always_ask,
+            guard,
+        } = self
+            .factory
+            .open(&cwd, resume.map(|id| id.0.as_ref()), mcp)
+            .await
+            .map_err(failure)?
+            .ok_or_else(|| invalid("session not found in this directory"))?;
+        let id = SessionId::new(journal.id());
+        let config = Config {
+            mode,
+            model,
+            models,
+            resolve,
         };
         let config_options = config.options();
-        let agent = build_agent(
-            choice,
-            Arc::new(registry),
-            options,
-            resources,
-            move |model| child_backend(model),
-        );
         agent.attach_journal(journal).map_err(failure)?;
-        let runtime = self.runtime.open(agent).map_err(failure)?;
+        let session = Arc::new(Session {
+            cwd,
+            _guard: guard,
+            runtime: self.runtime.open(agent).map_err(failure)?,
+            config: Mutex::new(config),
+            ask_mode: std::sync::atomic::AtomicBool::new(mode == Mode::Ask),
+            operation: Arc::default(),
+            forms: self.forms.load(std::sync::atomic::Ordering::Relaxed),
+        });
 
-        replay(connection, &id, history)?;
         let approval_connection = connection.clone();
-        let approval_session = runtime.clone();
+        let approval_session = Arc::downgrade(&session);
         let approval_id = id.clone();
-        let approval_ask_mode = Arc::clone(&ask_mode);
-        connection.spawn(async move {
-            approve_calls(
-                approval_connection,
-                approval_id,
-                approval_session,
-                approval_rx,
-                always_ask,
-                approval_ask_mode,
-            )
-            .await;
-            Ok(())
-        })?;
-        self.sessions.lock().await.insert(
-            id.0.to_string(),
-            Arc::new(Session {
-                _mcp: mcp,
-                runtime,
-                config: Mutex::new(config),
-                ask_mode,
-                operation: Arc::default(),
-                forms: self.forms.load(std::sync::atomic::Ordering::Relaxed),
-            }),
-        );
+        let start = replay(connection, &id, history).and_then(|()| {
+            connection.spawn(async move {
+                approve_calls(
+                    approval_connection,
+                    approval_id,
+                    approval_session,
+                    approval_rx,
+                    always_ask,
+                )
+                .await;
+                Ok(())
+            })
+        });
+        if let Err(error) = start {
+            self.runtime.close(id.0.as_ref());
+            return Err(error);
+        }
+        self.sessions.lock().await.insert(id.0.to_string(), session);
         Ok((id, config_options))
     }
 }
@@ -278,10 +196,9 @@ impl Server {
 async fn approve_calls(
     connection: ClientConnection,
     id: SessionId,
-    runtime: SessionRuntime,
+    session: std::sync::Weak<Session>,
     mut requests: mpsc::UnboundedReceiver<ApprovalRequest>,
     always_ask: bool,
-    ask_mode: Arc<std::sync::atomic::AtomicBool>,
 ) {
     loop {
         let request = tokio::select! {
@@ -294,14 +211,19 @@ async fn approve_calls(
         if reply.is_closed() {
             continue;
         }
-        if !always_ask && !ask_mode.load(std::sync::atomic::Ordering::Relaxed) {
+        // The session owns the approval sender. The receiver must not keep
+        // that sender alive while waiting for the next approval.
+        let Some(active) = session.upgrade() else {
+            return;
+        };
+        if !always_ask && !active.ask_mode.load(std::sync::atomic::Ordering::Relaxed) {
             let _ = reply.send(Approval::Approved);
             continue;
         }
         let request = RequestPermissionRequest::new(
             id.clone(),
             ToolCallUpdate::new(
-                call_id(runtime.snapshot().task_id, &call.id),
+                call_id(active.runtime.snapshot().task_id, &call.id),
                 ToolCallUpdateFields::new()
                     .title(call.name)
                     .raw_input(call.input),
@@ -311,6 +233,7 @@ async fn approve_calls(
                 PermissionOption::new("reject", "Reject", PermissionOptionKind::RejectOnce),
             ],
         );
+        drop(active);
         let response = tokio::select! {
             _ = connection.incoming_closed() => return,
             _ = reply.closed() => continue,
@@ -555,16 +478,13 @@ pub(super) async fn configure(
             if session.runtime.snapshot().task_id.is_some() {
                 return Err(invalid("session is busy"));
             }
-            let choice = (config.factory)(value.0.as_ref());
+            let choice = (config.resolve)(value.0.as_ref()).map_err(failure)?;
             let model = choice.model.clone();
             session
                 .runtime
                 .dispatch(RuntimeCommand::ReplaceConnection {
-                    connection: solaris::agent_backend(choice),
-                    children: Some({
-                        let resolve = config.factory.clone();
-                        child_backend(move |model| resolve(model))
-                    }),
+                    connection: choice,
+                    children: Some(config.resolve.clone()),
                 })
                 .map_err(failure)?
                 .accepted()

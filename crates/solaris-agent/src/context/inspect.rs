@@ -147,8 +147,7 @@ pub(crate) fn inspect_context(
     };
 
     let reader = header
-        .tools
-        .iter()
+        .tools()
         .any(|tool| tool.name.as_str() == "read")
         .then_some("read");
     let skills_section = resources.skills.prompt_section(reader);
@@ -179,8 +178,7 @@ pub(crate) fn inspect_context(
         .saturating_sub(instructions_tokens);
 
     let tools: Vec<ContextSource> = header
-        .tools
-        .iter()
+        .tools()
         .map(|tool| ContextSource {
             name: tool.name.to_string(),
             tokens: saturating_u32(counter.count_tool(tool)),

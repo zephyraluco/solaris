@@ -40,7 +40,6 @@ pub(super) fn run(
     startup: Startup,
     overrides: ConnectionOverrides,
     execution: ExecutionSettings,
-    _ask_approval: bool,
     journal: Option<Arc<SessionJournal>>,
 ) -> Result<()> {
     let Startup {

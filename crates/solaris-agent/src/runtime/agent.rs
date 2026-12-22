@@ -493,8 +493,9 @@ impl Agent {
                     &text,
                     &declared,
                 );
-                header.tools = initial.tools;
-                header.request_id = initial.request_id;
+                let base_id = header.base_id;
+                header = initial;
+                header.base_id = base_id;
             }
             prompts.push(CachedPrompt { text, header });
         }
