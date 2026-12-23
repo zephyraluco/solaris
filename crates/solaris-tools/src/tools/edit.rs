@@ -115,6 +115,12 @@ impl Tool for EditTool {
                         return ToolOutput::error(format!("could not read {path}: {error}"));
                     }
                 };
+                if let Some(state) = &ctx.file_state
+                    && let Err(message) =
+                        state.check_before_mutate(&absolute, &path, Some(&raw), true)
+                {
+                    return ToolOutput::error(message);
+                }
                 let Ok(text) = String::from_utf8(raw) else {
                     return ToolOutput::error(format!(
                         "{path} is not a UTF-8 text file — `edit` only handles text"
@@ -141,7 +147,9 @@ impl Tool for EditTool {
                 }
 
                 let final_text = format!("{bom}{}", restore_line_endings(&updated, ending));
-                super::mutation::commit_change(
+                let saved_bytes = final_text.as_bytes().to_vec();
+                let record_path = absolute.clone();
+                let output = super::mutation::commit_change(
                     absolute,
                     Some(text.into_bytes()),
                     final_text,
@@ -149,7 +157,13 @@ impl Tool for EditTool {
                     &path,
                     || format!("Replaced {edit_count} block(s) in {path}."),
                 )
-                .await
+                .await;
+                if !output.is_error
+                    && let Some(state) = &ctx.file_state
+                {
+                    state.record(&record_path, &saved_bytes);
+                }
+                output
             })
             .await
     }

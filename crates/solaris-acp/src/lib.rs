@@ -7,7 +7,9 @@ mod session;
 
 pub use server::serve;
 
-use solaris_agent::{Agent, ApprovalRequest, ChildBackendFactory, Mode, SessionJournal};
+use solaris_agent::{
+    Agent, ApprovalRequest, ChildBackendFactory, Mode, SessionApprover, SessionJournal,
+};
 use std::{path::Path, sync::Arc};
 
 /// Builds an agent for a canonical workspace. Return None for an unknown resume ID.
@@ -30,7 +32,7 @@ pub struct PreparedSession {
     pub models: Vec<(String, String)>,
     pub resolve: ChildBackendFactory,
     pub approvals: tokio::sync::mpsc::UnboundedReceiver<ApprovalRequest>,
-    pub always_ask: bool,
+    pub session_approver: Option<Arc<SessionApprover>>,
     /// Keeps application resources such as MCP connections alive until session teardown.
     pub guard: Box<dyn Send + Sync>,
 }

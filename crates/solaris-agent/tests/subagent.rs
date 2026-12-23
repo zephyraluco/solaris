@@ -816,6 +816,83 @@ async fn an_explicit_child_model_failure_is_reported_without_falling_back() {
     assert!(!model.requests().iter().any(is_child));
 }
 
+#[tokio::test]
+async fn subagent_does_not_inherit_parent_stop_hooks() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let marker = dir.path().join("stop-ran.log");
+    #[cfg(windows)]
+    let stop_cmd = format!(
+        "Add-Content -Path '{}' -Value 'stop'; exit 0",
+        marker.display()
+    );
+    #[cfg(unix)]
+    let stop_cmd = format!("echo stop >> '{}'; exit 0", marker.display());
+
+    let model = Arc::new(Model::new("explore"));
+    let options = AgentOptions::in_directory(dir.path());
+    let agent = build_agent(Arc::clone(&model), options, &Arc::new(AtomicUsize::new(0)));
+    let parent = solaris_agent::SessionRuntime::new(agent);
+    parent
+        .dispatch(solaris_agent::RuntimeCommand::ReplaceResources {
+            resources: solaris_agent::ResourceSnapshot {
+                hooks: solaris_agent::LifecycleHooks {
+                    stop: vec![solaris_agent::HookRule {
+                        matcher: None,
+                        command: stop_cmd,
+                        timeout_secs: Some(10),
+                    }],
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        })
+        .expect("dispatch replace resources")
+        .accepted()
+        .await
+        .expect("replace resources");
+
+    let events = run(&parent, Mode::Default).await;
+    assert!(!result(&events).is_error, "child should succeed");
+    assert!(
+        model.requests().iter().any(is_child),
+        "child request must have executed"
+    );
+    // Stop hook should run exactly once — for the parent turn, NOT for the child subagent.
+    let contents = std::fs::read_to_string(&marker).expect("parent stop hook ran");
+    assert_eq!(
+        contents.lines().count(),
+        1,
+        "Stop hook must run only for parent, not child subagent: {contents:?}"
+    );
+}
+
+#[tokio::test]
+async fn parent_and_child_subagent_share_turn_budget_limit() {
+    // Parent round 1 costs $0.25 and delegates to child; child round 1 costs $0.25,
+    // bringing shared turn spend to $0.50 (hitting the $0.40 cap) so the parent
+    // stops cleanly with BudgetExceeded before starting parent round 2.
+    let model = Arc::new(Model::new("explore"));
+    let mut options = AgentOptions::default();
+    options.execution.max_budget_usd = Some(0.40);
+    let parent = solaris_agent::SessionRuntime::new(build_agent(
+        Arc::clone(&model),
+        options,
+        &Arc::new(AtomicUsize::new(0)),
+    ));
+
+    let events = run(&parent, Mode::Default).await;
+    assert_eq!(
+        parent.snapshot().stop_reason,
+        Some(solaris_agent::StopReason::BudgetExceeded)
+    );
+    assert!(
+        matches!(events.last(), Some(AgentEvent::Error(msg)) if msg.contains("budget limit")),
+        "expected budget limit error: {events:?}"
+    );
+    // Parent round 1 + child round 1 = 2 requests; parent round 2 must be skipped.
+    assert_eq!(model.requests().len(), 2);
+}
+
 #[path = "support/mod.rs"]
 mod test_support;
 

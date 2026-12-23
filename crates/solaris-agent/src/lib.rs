@@ -35,6 +35,7 @@ pub use solaris_tools::{
 
 pub use storage::{SessionInfo, SessionJournal, SessionRecord, SessionStore, StoreError};
 
+pub use policy::hooks::{HookOutcome, HookRule, LifecycleHooks};
 pub use policy::{PermissionEffect, PermissionRule, PolicyApprover, PolicyProfile};
 
 /// Per-session execution settings; children inherit these ceilings.
@@ -47,6 +48,9 @@ pub struct ExecutionSettings {
     /// Optional logical model-step limit; the final step is a text-only report.
     #[serde(default)]
     pub steps: Option<std::num::NonZeroU32>,
+    /// Optional per-turn cost ceiling in USD; reaching it stops before the next model request.
+    #[serde(default)]
+    pub max_budget_usd: Option<f64>,
     #[serde(default = "default_subagent_depth")]
     pub subagent_depth: u32,
 }
@@ -60,6 +64,7 @@ impl Default for ExecutionSettings {
             profile: Default::default(),
             rules: Vec::new(),
             steps: None,
+            max_budget_usd: None,
             subagent_depth: 1,
         }
     }

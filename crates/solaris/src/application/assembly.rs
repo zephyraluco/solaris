@@ -26,7 +26,7 @@ pub fn agent_backend(choice: BackendChoice) -> ConnectionConfig {
 
 use super::config::Config;
 use super::connection::BackendFactory;
-use solaris_agent::{AgentOptions, Approver, PromptContext, Skills};
+use solaris_agent::{AgentOptions, Approver};
 use solaris_provider::AuthStore;
 use solaris_tools::{ToolRegistry, ToolSelection};
 use std::{path::Path, sync::Arc};
@@ -63,8 +63,7 @@ pub(crate) fn with_tools(
     choice: BackendChoice,
     registry: Arc<ToolRegistry>,
     selection: &ToolSelection,
-    skills: &Skills,
-    prompt_context: &PromptContext,
+    resources: &solaris_agent::ResourceSnapshot,
     cwd: &Path,
     approver: Arc<dyn Approver>,
     execution: &solaris_agent::ExecutionSettings,
@@ -79,17 +78,10 @@ pub(crate) fn with_tools(
     options.execution = execution.clone();
     let factory = Arc::clone(factory);
     let auth = auth.clone();
-    let agent = super::session::build_agent(
-        choice,
-        registry,
-        options,
-        solaris_agent::ResourceSnapshot {
-            skills: skills.clone(),
-            prompt: prompt_context.clone(),
-            warnings: Vec::new(),
-        },
-        move |model| factory(&auth, model),
-    );
+    let agent =
+        super::session::build_agent(choice, registry, options, resources.clone(), move |model| {
+            factory(&auth, model)
+        });
     let agent = Arc::new(runtime.open(agent)?);
     Ok(agent)
 }

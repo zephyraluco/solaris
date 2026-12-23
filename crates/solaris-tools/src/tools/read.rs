@@ -96,8 +96,9 @@ impl Tool for ReadTool {
         }
 
         let cancel = ctx.cancel.clone();
+        let read_path = absolute.clone();
         let bytes = match tokio::task::spawn_blocking(move || {
-            crate::filesystem::read_with_cancel(&absolute, 32 * 1024 * 1024, Some(&cancel))
+            crate::filesystem::read_with_cancel(&read_path, 32 * 1024 * 1024, Some(&cancel))
         })
         .await
         .unwrap_or_else(|error| Err(std::io::Error::other(error)))
@@ -105,6 +106,9 @@ impl Tool for ReadTool {
             Ok(bytes) => bytes,
             Err(error) => return ToolOutput::error(format!("could not read {path}: {error}")),
         };
+        if let Some(state) = &ctx.file_state {
+            state.record(&absolute, &bytes);
+        }
         if crate::image::detect_media_type(&bytes).is_some() {
             if !ctx.images_enabled {
                 return ToolOutput::error(

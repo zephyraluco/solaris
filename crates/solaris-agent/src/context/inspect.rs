@@ -422,6 +422,7 @@ mod tests {
                 }],
                 ..Default::default()
             },
+            hooks: Default::default(),
             warnings: Vec::new(),
         };
         resources.prompt.prepare_paths(std::path::Path::new("."));

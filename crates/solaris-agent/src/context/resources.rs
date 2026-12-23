@@ -54,6 +54,8 @@ pub struct ResourceSnapshot {
     pub skills: Skills,
     /// Instructions used to build the system prompt.
     pub prompt: PromptContext,
+    /// Lifecycle hooks loaded from user and project `hooks.json`.
+    pub hooks: crate::LifecycleHooks,
     /// Nonfatal instruction-file diagnostics. Skill diagnostics live in skills.
     pub warnings: Vec<SkillWarning>,
 }
@@ -147,6 +149,23 @@ impl ResourcePaths {
             &mut seen,
             &mut snapshot.warnings,
         );
+
+        seen.clear();
+        if let Some(dir) = &config {
+            load_hooks(
+                &dir.join("hooks.json"),
+                &mut snapshot.hooks,
+                &mut seen,
+                &mut snapshot.warnings,
+            );
+        }
+        load_hooks(
+            &cwd.join(".solaris/hooks.json"),
+            &mut snapshot.hooks,
+            &mut seen,
+            &mut snapshot.warnings,
+        );
+
         snapshot.prompt.prepare_paths(&cwd);
         Ok(snapshot)
     }
@@ -216,6 +235,37 @@ fn load_file(
         Err(error) => warnings.push(SkillWarning {
             path: path.to_path_buf(),
             message: format!("could not read instructions: {error}"),
+        }),
+    }
+}
+
+fn load_hooks(
+    path: &Path,
+    hooks: &mut crate::LifecycleHooks,
+    seen: &mut BTreeSet<PathBuf>,
+    warnings: &mut Vec<SkillWarning>,
+) {
+    if !path.exists() {
+        return;
+    }
+    match std::fs::canonicalize(path).and_then(|real| {
+        if !seen.insert(real) {
+            return Ok(None);
+        }
+        let content = std::fs::read_to_string(path)?;
+        Ok(Some(content))
+    }) {
+        Ok(Some(content)) => match serde_json::from_str::<crate::LifecycleHooks>(&content) {
+            Ok(parsed) => hooks.extend(parsed),
+            Err(error) => warnings.push(SkillWarning {
+                path: path.to_path_buf(),
+                message: format!("could not parse hooks.json: {error}"),
+            }),
+        },
+        Ok(None) => {}
+        Err(error) => warnings.push(SkillWarning {
+            path: path.to_path_buf(),
+            message: format!("could not read hooks.json: {error}"),
         }),
     }
 }
@@ -311,5 +361,51 @@ mod tests {
             .insert(cwd.clone(), "/prepared/workspace".into());
         context.prepare_paths(&cwd);
         assert_eq!(context.model_path(&cwd), "/prepared/workspace");
+    }
+
+    #[test]
+    fn loads_global_and_project_hooks_json_in_order_and_warns_on_invalid_json() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let user = root.path().join("user");
+        let cwd = root.path().join("project");
+        std::fs::create_dir_all(&user).expect("user dir");
+        std::fs::create_dir_all(cwd.join(".solaris")).expect("project .solaris");
+
+        std::fs::write(
+            user.join("hooks.json"),
+            r#"{"PreToolUse":[{"matcher":"bash","command":"echo global"}]}"#,
+        )
+        .expect("write user hooks");
+        std::fs::write(
+            cwd.join(".solaris/hooks.json"),
+            r#"{"PreToolUse":[{"matcher":"edit","command":"echo project"}],"Stop":[{"command":"echo check"}]}"#,
+        )
+        .expect("write project hooks");
+
+        let paths = ResourcePaths {
+            cwd: cwd.clone(),
+            config_dir: Some(user),
+            home_dir: None,
+            extra_skills: Vec::new(),
+        };
+        let snapshot = paths.load().expect("load resources");
+        assert_eq!(snapshot.hooks.pre_tool_use.len(), 2);
+        assert_eq!(snapshot.hooks.pre_tool_use[0].command, "echo global");
+        assert_eq!(snapshot.hooks.pre_tool_use[1].command, "echo project");
+        assert_eq!(snapshot.hooks.stop.len(), 1);
+        assert!(snapshot.warnings.is_empty());
+
+        // Malformed project hooks.json produces a non-fatal warning.
+        std::fs::write(cwd.join(".solaris/hooks.json"), "{invalid json").expect("write bad json");
+        let snapshot = paths.load().expect("load resources with warning");
+        assert_eq!(snapshot.hooks.pre_tool_use.len(), 1);
+        assert!(
+            snapshot
+                .warnings
+                .iter()
+                .any(|w| w.message.contains("hooks.json")),
+            "expected hooks warning: {:?}",
+            snapshot.warnings
+        );
     }
 }

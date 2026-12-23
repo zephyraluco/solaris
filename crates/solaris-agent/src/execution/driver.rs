@@ -19,6 +19,7 @@ const TRUNCATED_CONTINUATION: &str = "Your previous response was cut off at the 
 const STEP_REPORT: &str = "The maximum number of steps for this run has been reached. Do not call tools. Return a concise report of completed work, findings, verification, remaining tasks and how to continue. State that this is a partial result if work remains.";
 const PHASE_BOUNDARY: &str = "solaris internal phase boundary";
 const LOOP_ABORT_BOUNDARY: &str = "solaris loop guard abort";
+const BUDGET_EXCEEDED_BOUNDARY: &str = "solaris budget limit exceeded";
 /// Brief grace window when cancelling so active tool cleanup (e.g. killing a
 /// child process tree) can finish before the SDK future is dropped.
 const GRACEFUL_CANCEL_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
@@ -35,6 +36,7 @@ enum PhaseOutcome {
     Handoff(Boundary),
     ContextOverflow(String),
     LoopDetected(String),
+    BudgetExceeded(String),
     Cancelled,
     StreamClosed,
     Failed(String),
@@ -107,6 +109,9 @@ impl AgentHook for Policy {
             .is_some()
         {
             return CompletionCallAction::stop(LOOP_ABORT_BOUNDARY);
+        }
+        if self.runner.budget_exceeded_message().is_some() {
+            return CompletionCallAction::stop(BUDGET_EXCEEDED_BOUNDARY);
         }
         if let Some(error) = self.runner.conversation.error() {
             return CompletionCallAction::stop(error);
@@ -230,7 +235,6 @@ impl AgentHook for Policy {
         _: &HookContext,
         event: ModelTurnFinished<'_>,
     ) -> ModelTurnAction {
-        let mut phase = self.phase.lock().unwrap_or_else(|p| p.into_inner());
         let text: String = event
             .content
             .iter()
@@ -239,20 +243,24 @@ impl AgentHook for Policy {
                 _ => None,
             })
             .collect();
-        if let Some(suffix) = text.strip_prefix(&phase.text)
-            && !suffix.is_empty()
+        let truncated = matches!(
+            event.finish_reason,
+            Some(rig_core::completion::FinishReason::Length)
+        );
         {
-            let _ = self.tx.send(AgentEvent::TextDelta(suffix.into()));
+            let mut phase = self.phase.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(suffix) = text.strip_prefix(&phase.text)
+                && !suffix.is_empty()
+            {
+                let _ = self.tx.send(AgentEvent::TextDelta(suffix.into()));
+            }
+            phase.reject_truncated = truncated;
         }
         for part in event.content {
             if let AssistantContent::ToolCall(call) = part {
                 let _ = self.tx.send(AgentEvent::ToolCall(business_call(call)));
             }
         }
-        let truncated = matches!(
-            event.finish_reason,
-            Some(rig_core::completion::FinishReason::Length)
-        );
         if truncated {
             let _ = self.tx.send(AgentEvent::OutputTruncated);
         } else {
@@ -262,8 +270,6 @@ impl AgentHook for Policy {
                 .unwrap_or_else(|p| p.into_inner())
                 .reset_truncation_continuations();
         }
-        phase.reject_truncated = truncated;
-        drop(phase);
         let has_tool_calls = event
             .content
             .iter()
@@ -276,13 +282,13 @@ impl AgentHook for Policy {
                 }
                 return ModelTurnAction::retry_with_feedback(inputs.join("\n\n"));
             }
+            let at_step_limit = self.runner.steps.is_some_and(|limit| {
+                self.runner
+                    .model_steps
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                    >= limit.get()
+            });
             if truncated {
-                let at_step_limit = self.runner.steps.is_some_and(|limit| {
-                    self.runner
-                        .model_steps
-                        .load(std::sync::atomic::Ordering::Relaxed)
-                        >= limit.get()
-                });
                 if !at_step_limit
                     && self
                         .runner
@@ -295,6 +301,46 @@ impl AgentHook for Policy {
                         "output truncated — continuing automatically".into(),
                     ));
                     return ModelTurnAction::retry_with_feedback(TRUNCATED_CONTINUATION);
+                }
+            } else if !at_step_limit && !self.runner.hooks.stop.is_empty() {
+                match self
+                    .runner
+                    .hooks
+                    .run_stop(
+                        &text,
+                        self.runner.current_cost(),
+                        &self.runner.cwd,
+                        &self.runner.cancel,
+                    )
+                    .await
+                {
+                    crate::HookOutcome::Allow { warnings, .. } => {
+                        for warning in warnings {
+                            let _ = self.tx.send(AgentEvent::Status(warning));
+                        }
+                    }
+                    crate::HookOutcome::Block { reason, warnings } => {
+                        for warning in warnings {
+                            let _ = self.tx.send(AgentEvent::Status(warning));
+                        }
+                        if self
+                            .runner
+                            .guard
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .try_stop_hook_block()
+                        {
+                            let _ = self.tx.send(AgentEvent::Status(format!(
+                                "stop hook blocked completion: {reason}"
+                            )));
+                            return ModelTurnAction::retry_with_feedback(format!(
+                                "Stop hook blocked completion. Address this before finishing:\n{reason}"
+                            ));
+                        }
+                        let _ = self.tx.send(AgentEvent::Status(
+                            "stop hook block limit reached — allowing turn to complete".into(),
+                        ));
+                    }
                 }
             }
         }
@@ -321,6 +367,9 @@ impl AgentHook for Policy {
             self.runner
                 .conversation
                 .observe_usage(&request.header, measured);
+            if let Some(cost) = response.usage.cost {
+                self.runner.record_cost(cost.total);
+            }
             phase.totals.add(measured, response.usage.cost);
         }
         OutcomeAction::proceed()
@@ -489,6 +538,9 @@ impl Serve for ToolBridge {
                 "the turn was cancelled",
             )));
         };
+        if !self.policy.runner.shared_budget {
+            self.policy.runner.record_cost(outcome.totals.cost_usd);
+        }
         self.policy
             .phase
             .lock()
@@ -543,6 +595,10 @@ impl Runner {
                 let _ = tx.send(AgentEvent::Error(error));
                 return;
             }
+            if let Some(message) = self.budget_exceeded_message() {
+                self.give_up_with_reason(crate::StopReason::BudgetExceeded, message, &tx);
+                return;
+            }
 
             let compacted = self
                 .compact(force_compaction, &tx, &mut total, &mut cost_usd)
@@ -571,6 +627,11 @@ impl Runner {
                 PhaseOutcome::LoopDetected(reason) => {
                     self.conversation.refresh();
                     self.give_up_with_reason(crate::StopReason::LoopDetected, reason, &tx);
+                    return;
+                }
+                PhaseOutcome::BudgetExceeded(reason) => {
+                    self.conversation.refresh();
+                    self.give_up_with_reason(crate::StopReason::BudgetExceeded, reason, &tx);
                     return;
                 }
                 PhaseOutcome::ContextOverflow(message) => {
@@ -783,6 +844,14 @@ impl Runner {
                     .unwrap_or("stopped after repeated identical tool failures")
                     .to_owned();
                 PhaseOutcome::LoopDetected(reason)
+            }
+            (_, Err(rig_agent::completion::PromptError::Cancelled { reason, .. }))
+                if reason == BUDGET_EXCEEDED_BOUNDARY =>
+            {
+                let reason = self
+                    .budget_exceeded_message()
+                    .unwrap_or_else(|| "stopped because the turn cost budget was exceeded".into());
+                PhaseOutcome::BudgetExceeded(reason)
             }
             (
                 Some(boundary),

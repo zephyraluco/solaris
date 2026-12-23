@@ -24,6 +24,7 @@ pub enum StopReason {
     Completed,
     StepLimit,
     LoopDetected,
+    BudgetExceeded,
     ExecutionError,
     UserCancelled,
     Shutdown,

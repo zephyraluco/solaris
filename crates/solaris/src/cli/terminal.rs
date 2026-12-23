@@ -94,6 +94,7 @@ pub(super) fn run(
         tools,
         skills: resources.skills,
         prompt_context: resources.prompt,
+        hooks: resources.hooks,
         resource_paths: Some(resource_paths),
         // Interactive TUI sessions always attach the confirmation channel so
         // `default` confirms mutating tools, `ask` confirms every tool, and

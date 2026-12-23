@@ -266,6 +266,66 @@ fn acp_tool_approval_controls_execution_and_updates_the_same_call() {
 }
 
 #[test]
+fn acp_default_mode_confirms_mutating_calls_without_flag_and_supports_allow_always() {
+    use serde_json::json;
+    let dir = tempfile::tempdir().unwrap();
+    let (endpoint, server) = serve_responses(vec![
+        sse_reply(
+            json!({"tool_calls":[{"index":0,"id":"write-1","type":"function","function":{"name":"write","arguments":"{\"path\":\"first.txt\",\"content\":\"one\"}"}}]}),
+            "tool_calls",
+        ),
+        sse_reply(
+            json!({"tool_calls":[{"index":0,"id":"write-2","type":"function","function":{"name":"write","arguments":"{\"path\":\"second.txt\",\"content\":\"two\"}"}}]}),
+            "tool_calls",
+        ),
+        sse_reply(json!({"content":"both written"}), "stop"),
+    ]);
+    // Started without `--confirm-tools`: Default mode must still ask for mutating tools.
+    let mut peer = AcpProcess::start(dir.path(), &endpoint, &[]);
+    let id = peer.new_session(dir.path());
+    peer.send(json!({"id":3,"method":"session/prompt","params":{"sessionId":id,"prompt":[{"type":"text","text":"write two files"}]}}));
+    let permission = loop {
+        let frame = peer.recv();
+        assert_ne!(
+            frame["id"], 3,
+            "Default mode must ask before write: {frame}"
+        );
+        if frame["method"] == "session/request_permission" {
+            break frame;
+        }
+    };
+    let options = permission["params"]["options"]
+        .as_array()
+        .expect("permission options");
+    assert!(
+        options
+            .iter()
+            .any(|opt| opt["optionId"] == "allow_always" && opt["kind"] == "allow_always"),
+        "ACP permission request should expose allow_always: {permission}"
+    );
+    // Approving with `allow_always` lets the second `write` run without a second prompt.
+    peer.send(json!({"id":permission["id"],"result":{"outcome":{"outcome":"selected","optionId":"allow_always"}}}));
+    let (response, updates) = peer.response(3);
+    assert_eq!(response["result"]["stopReason"], "end_turn", "{response}");
+    assert!(
+        !updates
+            .iter()
+            .any(|frame| frame["method"] == "session/request_permission"),
+        "second write should be auto-approved by SessionApprover"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("first.txt")).unwrap(),
+        "one"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("second.txt")).unwrap(),
+        "two"
+    );
+    peer.close();
+    assert_eq!(server.join().unwrap().len(), 3);
+}
+
+#[test]
 fn acp_validates_inline_images_and_passes_them_to_the_model() {
     use serde_json::json;
     let dir = tempfile::tempdir().unwrap();

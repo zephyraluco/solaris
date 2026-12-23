@@ -149,6 +149,8 @@ pub struct AppOptions {
     pub skills: Skills,
     /// Loaded global/project prompt instructions.
     pub prompt_context: PromptContext,
+    /// Loaded global/project lifecycle hooks.
+    pub hooks: solaris_agent::LifecycleHooks,
     /// Filesystem locations to revisit on /reload; absent in isolated callers.
     pub resource_paths: Option<ResourcePaths>,
     /// Whether a call that changes something is confirmed before it runs.
@@ -208,6 +210,7 @@ impl AppOptions {
             tools: ToolSelection::none(),
             skills: Skills::empty(),
             prompt_context: PromptContext::default(),
+            hooks: solaris_agent::LifecycleHooks::default(),
             resource_paths: None,
             ask_approval: false,
             journal: None,
@@ -321,6 +324,7 @@ impl App {
             tools,
             skills,
             prompt_context,
+            hooks,
             resource_paths,
             ask_approval,
             journal,
@@ -361,12 +365,17 @@ impl App {
         let choice = resolve_backend(&backend_factory, &auth, &mut config);
         let provider_config = Arc::clone(&choice.configuration);
         let model_source = Arc::clone(&choice.models);
+        let initial_resources = solaris_agent::ResourceSnapshot {
+            skills: skills.clone(),
+            prompt: prompt_context,
+            hooks: hooks.clone(),
+            warnings: Vec::new(),
+        };
         let agent = with_tools(
             choice,
             Arc::clone(&registry),
             &tools,
-            &skills,
-            &prompt_context,
+            &initial_resources,
             &cwd,
             Arc::clone(&approver),
             &execution,
@@ -402,7 +411,7 @@ impl App {
             discover_models,
         );
         let resources =
-            crate::application::resources::ResourceController::new(skills, resource_paths);
+            crate::application::resources::ResourceController::new(skills, hooks, resource_paths);
         let session_page = SessionContainer::new(editor, &theme);
         let mut app = Self {
             connection,
@@ -1633,7 +1642,7 @@ mod tests {
             let mut app = app();
             let (tx, mut rx) = unbounded_channel();
             let policy = solaris_agent::PolicyApprover {
-                profile: solaris_agent::PolicyProfile::Trusted,
+                profile: solaris_agent::PolicyProfile::AutoApprove,
                 read_only_tools: [name.to_owned()].into_iter().collect(),
                 cwd: app.cwd.clone(),
                 rules: vec![solaris_agent::PermissionRule {
@@ -1681,8 +1690,12 @@ mod tests {
     fn interactive_confirmation_uses_ask_semantics_without_raising_read_only_limits() {
         use solaris_agent::PolicyProfile;
         for (profile, expected) in [
-            (PolicyProfile::Trusted, PolicyProfile::Ask),
-            (PolicyProfile::Ask, PolicyProfile::Ask),
+            (PolicyProfile::AutoApprove, PolicyProfile::ConfirmMutations),
+            (
+                PolicyProfile::ConfirmMutations,
+                PolicyProfile::ConfirmMutations,
+            ),
+            (PolicyProfile::ConfirmAll, PolicyProfile::ConfirmAll),
             (PolicyProfile::ReadOnly, PolicyProfile::ReadOnly),
         ] {
             let mut options = AppOptions::new(

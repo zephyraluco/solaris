@@ -137,6 +137,9 @@ pub struct ToolContext {
     pub cancel: Cancel,
     /// True only when the selected model explicitly accepts image input.
     pub images_enabled: bool,
+    /// Optional per-session file fingerprint tracker enforcing read-before-edit
+    /// and stale-file detection across turns.
+    pub file_state: Option<Arc<crate::ReadFileState>>,
 }
 
 impl ToolContext {
@@ -147,7 +150,14 @@ impl ToolContext {
             temp_dir: temp_dir.into(),
             cancel: Cancel::new(),
             images_enabled: false,
+            file_state: None,
         }
+    }
+
+    /// Attach a shared session [`ReadFileState`] tracker to this context.
+    pub fn with_file_state(mut self, file_state: Arc<crate::ReadFileState>) -> Self {
+        self.file_state = Some(file_state);
+        self
     }
 
     /// Whether the caller has asked for a stop.

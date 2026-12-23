@@ -1,4 +1,5 @@
 //! Approval rules are tool policy, not an operating-system sandbox.
+pub(crate) mod hooks;
 use crate::{Approval, Approver};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -9,9 +10,19 @@ use std::sync::Arc;
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum PolicyProfile {
+    /// Auto-approve calls without consulting `fallback`; explicit `Ask` and
+    /// `Deny` rules still apply. (Legacy config alias: `"trusted"`.)
     #[default]
-    Trusted,
-    Ask,
+    #[serde(alias = "auto", alias = "trusted")]
+    AutoApprove,
+    /// Auto-approve read-only tools; consult `fallback` for mutating tools.
+    /// (Legacy config alias: `"ask"`.)
+    #[serde(alias = "ask")]
+    ConfirmMutations,
+    /// Consult `fallback` for every tool call (including read-only inspection),
+    /// except interactive `question` unless overridden by an explicit rule.
+    ConfirmAll,
+    /// Hard read-only ceiling: deny all mutating tools regardless of mode or rules.
     ReadOnly,
 }
 
@@ -37,6 +48,10 @@ pub struct PolicyApprover {
     pub cwd: PathBuf,
     pub rules: Vec<PermissionRule>,
     pub fallback: Arc<dyn Approver>,
+}
+
+pub(crate) fn glob_matches(pattern: &str, text: &str) -> bool {
+    matches(pattern, text)
 }
 
 fn matches(pattern: &str, text: &str) -> bool {
@@ -91,18 +106,22 @@ impl Approver for PolicyApprover {
         if self.profile == PolicyProfile::ReadOnly && !read_only {
             return Approval::Denied;
         }
-        if self.rules.is_empty() {
-            // `question` is an interactive user prompt rather than a workspace
-            // side effect, so it runs directly unless an explicit rule overrides it.
-            if call.name == "question" {
-                return Approval::Approved;
+        let default_effect = if call.name == "question" {
+            PermissionEffect::Allow
+        } else {
+            match self.profile {
+                PolicyProfile::AutoApprove | PolicyProfile::ReadOnly => PermissionEffect::Allow,
+                PolicyProfile::ConfirmMutations if read_only => PermissionEffect::Allow,
+                PolicyProfile::ConfirmMutations | PolicyProfile::ConfirmAll => {
+                    PermissionEffect::Ask
+                }
             }
-            return if self.profile == PolicyProfile::Trusted
-                || (self.profile == PolicyProfile::Ask && !read_only)
-            {
-                self.fallback.approve(call).await
-            } else {
-                Approval::Approved
+        };
+        if self.rules.is_empty() {
+            return match default_effect {
+                PermissionEffect::Allow => Approval::Approved,
+                PermissionEffect::Deny => Approval::Denied,
+                PermissionEffect::Ask => self.fallback.approve(call).await,
             };
         }
         let resource = if matches!(call.name.as_str(), "bash" | "powershell" | "cmd") {
@@ -146,15 +165,7 @@ impl Approver for PolicyApprover {
                     && path_rule_matches(&call.name, &rule.resource, &resource)
             })
             .map(|r| r.effect)
-            .unwrap_or(if call.name == "question" {
-                PermissionEffect::Allow
-            } else if self.profile == PolicyProfile::Trusted
-                || (self.profile == PolicyProfile::Ask && !read_only)
-            {
-                PermissionEffect::Ask
-            } else {
-                PermissionEffect::Allow
-            });
+            .unwrap_or(default_effect);
         match effect {
             PermissionEffect::Allow => Approval::Approved,
             PermissionEffect::Deny => Approval::Denied,
@@ -212,7 +223,7 @@ mod tests {
         std::fs::create_dir(&protected).unwrap();
         symlink(&protected, workspace.join("link")).unwrap();
         let policy = PolicyApprover {
-            profile: PolicyProfile::Trusted,
+            profile: PolicyProfile::AutoApprove,
             read_only_tools: Default::default(),
             cwd: workspace.clone(),
             rules: vec![
@@ -246,7 +257,11 @@ mod tests {
 
     #[tokio::test]
     async fn reads_without_matching_ask_rules_remain_automatic() {
-        for profile in [PolicyProfile::Ask, PolicyProfile::ReadOnly] {
+        for profile in [
+            PolicyProfile::AutoApprove,
+            PolicyProfile::ConfirmMutations,
+            PolicyProfile::ReadOnly,
+        ] {
             for rules in [
                 vec![],
                 vec![PermissionRule {
@@ -277,16 +292,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn trusted_custom_approvers_can_still_refuse_reads() {
-        let policy = PolicyApprover {
-            profile: PolicyProfile::Trusted,
+    async fn confirm_all_consults_fallback_for_reads_and_auto_approve_enforces_explicit_rules() {
+        let confirm_all = PolicyApprover {
+            profile: PolicyProfile::ConfirmAll,
             rules: Vec::new(),
             read_only_tools: ["read".into()].into_iter().collect(),
             cwd: std::env::current_dir().expect("cwd"),
             fallback: Arc::new(crate::DenyAll),
         };
         assert_eq!(
-            policy
+            confirm_all
                 .approve(&ToolCall::new(
                     "read",
                     "read",
@@ -295,6 +310,51 @@ mod tests {
                 .await,
             Approval::Denied
         );
+
+        // AutoApprove allows unmatched calls without consulting fallback, while
+        // explicit Ask and Deny rules still take effect.
+        let auto = PolicyApprover {
+            profile: PolicyProfile::AutoApprove,
+            rules: vec![PermissionRule {
+                tool: "bash".into(),
+                resource: "rm *".into(),
+                effect: PermissionEffect::Ask,
+            }],
+            read_only_tools: ["read".into()].into_iter().collect(),
+            cwd: std::env::current_dir().expect("cwd"),
+            fallback: Arc::new(crate::DenyAll),
+        };
+        assert_eq!(
+            auto.approve(&ToolCall::new(
+                "w1",
+                "write",
+                serde_json::json!({"path":"Cargo.toml"})
+            ))
+            .await,
+            Approval::Approved
+        );
+        assert_eq!(
+            auto.approve(&ToolCall::new(
+                "b1",
+                "bash",
+                serde_json::json!({"command":"rm -rf tmp"})
+            ))
+            .await,
+            Approval::Denied
+        );
+
+        // Serde accepts canonical names and legacy aliases.
+        for (raw, expected) in [
+            ("\"auto-approve\"", PolicyProfile::AutoApprove),
+            ("\"trusted\"", PolicyProfile::AutoApprove),
+            ("\"confirm-mutations\"", PolicyProfile::ConfirmMutations),
+            ("\"ask\"", PolicyProfile::ConfirmMutations),
+            ("\"confirm-all\"", PolicyProfile::ConfirmAll),
+            ("\"read-only\"", PolicyProfile::ReadOnly),
+        ] {
+            let parsed: PolicyProfile = serde_json::from_str(raw).expect(raw);
+            assert_eq!(parsed, expected, "{raw}");
+        }
     }
 
     #[tokio::test]
@@ -302,8 +362,9 @@ mod tests {
         let directory = tempfile::tempdir().expect("directory");
         let cwd = directory.path().canonicalize().expect("cwd");
         for profile in [
-            PolicyProfile::Trusted,
-            PolicyProfile::Ask,
+            PolicyProfile::AutoApprove,
+            PolicyProfile::ConfirmMutations,
+            PolicyProfile::ConfirmAll,
             PolicyProfile::ReadOnly,
         ] {
             for name in ["grep", "find", "ls"] {
@@ -340,7 +401,11 @@ mod tests {
         use std::sync::atomic::{AtomicUsize, Ordering};
         let directory = tempfile::tempdir().expect("directory");
         let cwd = directory.path().canonicalize().expect("cwd");
-        for profile in [PolicyProfile::Ask, PolicyProfile::ReadOnly] {
+        for profile in [
+            PolicyProfile::AutoApprove,
+            PolicyProfile::ConfirmMutations,
+            PolicyProfile::ReadOnly,
+        ] {
             for name in ["grep", "find", "ls"] {
                 let called = Arc::new(AtomicUsize::new(0));
                 let observed = Arc::clone(&called);
@@ -424,7 +489,7 @@ mod tests {
                 let called = Arc::new(AtomicUsize::new(0));
                 let observed = Arc::clone(&called);
                 let policy = PolicyApprover {
-                    profile: PolicyProfile::Trusted,
+                    profile: PolicyProfile::AutoApprove,
                     cwd: std::env::current_dir().expect("cwd"),
                     read_only_tools: Default::default(),
                     rules: vec![PermissionRule {
@@ -476,7 +541,7 @@ mod tests {
             .expect("canonical cwd");
         for name in ["bash", "powershell", "cmd"] {
             let policy = PolicyApprover {
-                profile: PolicyProfile::Trusted,
+                profile: PolicyProfile::AutoApprove,
                 cwd: cwd.clone(),
                 read_only_tools: Default::default(),
                 rules: vec![

@@ -68,6 +68,8 @@ pub(crate) struct TurnInput {
     pub base_id: String,
     pub subagent: Option<Arc<SubagentRunner>>,
     pub validators: ValidatorCache,
+    pub file_state: Option<Arc<solaris_tools::ReadFileState>>,
+    pub hooks: crate::LifecycleHooks,
 }
 
 /// Start a turn, streaming what it produces.
@@ -99,9 +101,16 @@ pub(crate) fn start(input: TurnInput) -> AgentEventStream {
         base_id,
         subagent,
         validators,
+        file_state,
+        hooks,
     } = input;
 
     let jobs = services.jobs.clone();
+    let shared_budget = services.turn_budget.is_some();
+    let turn_cost_usd = services
+        .turn_budget
+        .clone()
+        .unwrap_or_else(|| Arc::new(std::sync::Mutex::new(0.0)));
     let inner: Arc<dyn ModelConnector> =
         Arc::new(crate::execution::connection::ExecutionConnector {
             inner,
@@ -137,12 +146,20 @@ pub(crate) fn start(input: TurnInput) -> AgentEventStream {
         guard: std::sync::Mutex::new(LoopGuard::default()),
         questions: options.questions.clone(),
         steps: options.execution.steps,
+        max_budget_usd: options
+            .execution
+            .max_budget_usd
+            .filter(|budget| budget.is_finite() && *budget > 0.0),
+        turn_cost_usd,
+        shared_budget,
         model_steps: std::sync::atomic::AtomicU32::new(0),
         inner,
         tools,
         tool_index,
         specs,
         validators,
+        file_state,
+        hooks,
         approver: Arc::clone(&options.approver),
         cwd: options.cwd.clone(),
         temp_dir: options.temp_dir.clone(),
@@ -184,12 +201,17 @@ struct Runner {
     questions: Option<crate::Questions>,
     outcome: Arc<std::sync::Mutex<Option<crate::StopReason>>>,
     steps: Option<std::num::NonZeroU32>,
+    max_budget_usd: Option<f64>,
+    turn_cost_usd: Arc<std::sync::Mutex<f64>>,
+    shared_budget: bool,
     model_steps: std::sync::atomic::AtomicU32,
     inner: Arc<dyn ModelConnector>,
     tools: Vec<Arc<dyn Tool>>,
     tool_index: std::collections::HashMap<String, Arc<dyn Tool>>,
     specs: Vec<ToolSpec>,
     validators: ValidatorCache,
+    file_state: Option<Arc<solaris_tools::ReadFileState>>,
+    hooks: crate::LifecycleHooks,
     active_tools: std::sync::Mutex<std::collections::BTreeSet<String>>,
     cached_header: std::sync::Mutex<Option<crate::context::projection::Header>>,
     guard: std::sync::Mutex<LoopGuard>,
@@ -241,6 +263,27 @@ impl Runner {
         *self.outcome.lock().unwrap_or_else(|p| p.into_inner()) = Some(reason);
         self.emit_context(tx);
         let _ = tx.send(AgentEvent::Error(message));
+    }
+
+    fn record_cost(&self, delta: f64) {
+        if delta.is_finite() && delta > 0.0 {
+            let mut cost = self.turn_cost_usd.lock().unwrap_or_else(|p| p.into_inner());
+            *cost += delta;
+        }
+    }
+
+    fn current_cost(&self) -> f64 {
+        *self.turn_cost_usd.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn budget_exceeded_message(&self) -> Option<String> {
+        let cap = self.max_budget_usd?;
+        let current = self.current_cost();
+        (current >= cap).then(|| {
+            format!(
+                "stopped because turn cost (${current:.4}) reached the configured budget limit (${cap:.4})"
+            )
+        })
     }
 
     fn has_pending_steering(&self) -> bool {
@@ -359,6 +402,7 @@ impl Runner {
         .await;
         *total = total.merge(outcome.usage);
         *cost_usd += outcome.cost_usd;
+        self.record_cost(outcome.cost_usd);
         if outcome.text.is_none() {
             return false;
         }
@@ -506,6 +550,30 @@ impl Runner {
             None
         };
 
+        if !self.hooks.pre_tool_use.is_empty() {
+            match self
+                .hooks
+                .run_pre_tool_use(call, &self.cwd, &self.cancel)
+                .await
+            {
+                crate::HookOutcome::Allow { warnings, .. } => {
+                    for warning in warnings {
+                        let _ = tx.send(AgentEvent::Status(warning));
+                    }
+                }
+                crate::HookOutcome::Block { reason, warnings } => {
+                    for warning in warnings {
+                        let _ = tx.send(AgentEvent::Status(warning));
+                    }
+                    return ToolResult::error(
+                        call,
+                        format!("blocked by PreToolUse hook: {reason}"),
+                    )
+                    .into();
+                }
+            }
+        }
+
         let approval = tokio::select! {
             biased;
             _ = wait_for_cancel(&self.cancel) => return ToolResult::error(call, "the turn was cancelled while waiting for approval").into(),
@@ -560,6 +628,7 @@ impl Runner {
                 |journal| journal.store().artifact_dir(),
             ),
             cancel: self.cancel.clone(),
+            file_state: self.file_state.clone(),
         };
         let (output, totals) = if call.name == "question" {
             let Some(questions) = &self.questions else {
@@ -689,7 +758,38 @@ impl Runner {
             )
         };
 
-        let result = output.into_result(call);
+        let mut result = output.into_result(call);
+        if !self.hooks.post_tool_use.is_empty() && !self.cancel.is_cancelled() {
+            match self
+                .hooks
+                .run_post_tool_use(call, &result, &self.cwd, &self.cancel)
+                .await
+            {
+                crate::HookOutcome::Allow { feedback, warnings } => {
+                    for warning in warnings {
+                        let _ = tx.send(AgentEvent::Status(warning));
+                    }
+                    if let Some(note) = feedback {
+                        if !result.output.is_empty() {
+                            result.output.push_str("\n\n");
+                        }
+                        result.output.push_str("[PostToolUse hook]\n");
+                        result.output.push_str(&note);
+                    }
+                }
+                crate::HookOutcome::Block { reason, warnings } => {
+                    for warning in warnings {
+                        let _ = tx.send(AgentEvent::Status(warning));
+                    }
+                    if !result.output.is_empty() {
+                        result.output.push_str("\n\n");
+                    }
+                    result.output.push_str("[PostToolUse hook blocked]\n");
+                    result.output.push_str(&reason);
+                    result.is_error = true;
+                }
+            }
+        }
         CallOutcome { result, totals }
     }
 
@@ -979,6 +1079,8 @@ mod tests {
         /// Shared with the loop, so a test can look at what the turn left behind
         /// rather than only at what it streamed.
         conversation: Arc<Conversation>,
+        hooks: crate::LifecycleHooks,
+        file_state: Option<Arc<solaris_tools::ReadFileState>>,
     }
 
     impl Turn {
@@ -997,7 +1099,19 @@ mod tests {
                 follow_up: Queue::new(),
                 context_window: 0,
                 conversation: Arc::new(Conversation::new()),
+                hooks: crate::LifecycleHooks::default(),
+                file_state: None,
             }
+        }
+
+        fn hooks(mut self, hooks: crate::LifecycleHooks) -> Self {
+            self.hooks = hooks;
+            self
+        }
+
+        fn file_state(mut self, file_state: Arc<solaris_tools::ReadFileState>) -> Self {
+            self.file_state = Some(file_state);
+            self
         }
 
         fn options(mut self, options: AgentOptions) -> Self {
@@ -1064,6 +1178,8 @@ mod tests {
                 base_id: String::new(),
                 subagent: None,
                 validators: Default::default(),
+                file_state: self.file_state,
+                hooks: self.hooks,
             });
             let mut events = Vec::new();
             while let Some(event) = stream.next().await {
@@ -1556,6 +1672,8 @@ mod tests {
             base_id: String::new(),
             subagent: None,
             validators: Default::default(),
+            file_state: None,
+            hooks: Default::default(),
         });
         // Read one round's worth, then walk away.
         while let Some(event) = stream.next().await {
@@ -2583,6 +2701,8 @@ mod tests {
             base_id: "test".into(),
             subagent: None,
             validators: Default::default(),
+            file_state: None,
+            hooks: Default::default(),
         });
         let mut events = Vec::new();
         while let Some(event) = stream.next().await {
@@ -2852,6 +2972,216 @@ mod tests {
         });
         assert!(feedback_sent, "expected decline feedback in tool result: {events:?}");
         assert_eq!(text(&events), "switched strategy");
+    }
+
+    #[tokio::test]
+    async fn cost_budget_cap_aborts_before_next_model_round() {
+        let inner = Scripted::new(vec![
+            vec![
+                AgentEvent::ToolCall(call("c1", "record")),
+                AgentEvent::TurnComplete {
+                    usage: Usage::new(100, 50),
+                    cost_usd: 0.05,
+                },
+            ],
+            round(vec![AgentEvent::TextDelta("should not run".into())]),
+        ]);
+        let mut options = AgentOptions::default();
+        options.execution.max_budget_usd = Some(0.02);
+
+        let outcome = Arc::new(std::sync::Mutex::new(None));
+        let mut stream = start(TurnInput {
+            outcome: Arc::clone(&outcome),
+            owner: "budget".into(),
+            lease: None,
+            inner: inner.clone(),
+            tools: vec![Arc::new(Recording::default())],
+            options,
+            services: Default::default(),
+            cancel: Cancel::new(),
+            steering: Queue::new(),
+            follow_up: Queue::new(),
+            conversation: Arc::new(Conversation::new()),
+            system: "sys".into(),
+            prompt: "work".into(),
+            context_window: 100_000,
+            model_key: "test".into(),
+            base_id: "test".into(),
+            subagent: None,
+            validators: Default::default(),
+            file_state: None,
+            hooks: Default::default(),
+        });
+        let mut events = Vec::new();
+        while let Some(event) = stream.next().await {
+            events.push(event);
+        }
+
+        assert_eq!(
+            *outcome.lock().unwrap(),
+            Some(crate::StopReason::BudgetExceeded)
+        );
+        assert_eq!(inner.requests().len(), 1, "must not start round 2 after budget is hit");
+        assert!(matches!(
+            events.last(),
+            Some(AgentEvent::Error(msg)) if msg.contains("budget limit")
+        ));
+    }
+
+    #[tokio::test]
+    async fn read_file_state_blocks_unread_and_stale_edits_across_rounds() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join("target.txt");
+        std::fs::write(&file, "alpha\n").expect("seed");
+
+        let queue = Arc::new(solaris_tools::FileMutationQueue::new());
+        let read_tool: Arc<dyn Tool> = Arc::new(solaris_tools::tools::read::ReadTool::new());
+        let edit_tool: Arc<dyn Tool> = Arc::new(solaris_tools::tools::edit::EditTool::new(queue));
+
+        let inner = Scripted::new(vec![
+            // 1. Try editing without reading first -> rejected.
+            round(vec![AgentEvent::ToolCall(ToolCall::new(
+                "c1",
+                "edit",
+                json!({"path": "target.txt", "edits": [{"oldText": "alpha", "newText": "beta"}]}),
+            ))]),
+            // 2. Read the file, then edit -> succeeds.
+            round(vec![AgentEvent::ToolCall(ToolCall::new(
+                "c2",
+                "read",
+                json!({"path": "target.txt"}),
+            ))]),
+            round(vec![AgentEvent::ToolCall(ToolCall::new(
+                "c3",
+                "edit",
+                json!({"path": "target.txt", "edits": [{"oldText": "alpha", "newText": "beta"}]}),
+            ))]),
+            round(vec![AgentEvent::TextDelta("done".into())]),
+        ]);
+
+        let mut turn = Turn::of(inner, read_tool)
+            .options(AgentOptions::in_directory(dir.path()))
+            .file_state(Arc::new(solaris_tools::ReadFileState::new()));
+        turn.tools.push(edit_tool);
+        let events = turn.run("update target").await;
+
+        let results: Vec<&ToolResult> = events
+            .iter()
+            .filter_map(|ev| match ev {
+                AgentEvent::ToolResult { result, .. } => Some(result),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(results.len(), 3);
+        assert!(
+            results[0].is_error && results[0].output.contains("has not been read"),
+            "first edit must be blocked: {:?}",
+            results[0]
+        );
+        assert!(!results[1].is_error, "read must succeed: {:?}", results[1]);
+        assert!(!results[2].is_error, "edit after read must succeed: {:?}", results[2]);
+        assert_eq!(std::fs::read_to_string(&file).expect("read"), "beta\n");
+    }
+
+    #[tokio::test]
+    async fn lifecycle_hooks_block_pre_tool_append_post_tool_and_gate_stop() {
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        #[cfg(windows)]
+        let pre_block = "[Console]::Error.WriteLine('policy blocked'); exit 2";
+        #[cfg(unix)]
+        let pre_block = "echo 'policy blocked' >&2; exit 2";
+
+        #[cfg(windows)]
+        let post_note = "Write-Output 'lint passed'; exit 0";
+        #[cfg(unix)]
+        let post_note = "echo 'lint passed'; exit 0";
+
+        // Stop hook blocks once (creating a marker file) and allows the second time.
+        let marker = dir.path().join("stop-once.flag");
+        #[cfg(windows)]
+        let stop_once = format!(
+            "if (Test-Path '{}') {{ exit 0 }} else {{ Set-Content -Path '{}' -Value '1'; [Console]::Error.WriteLine('run tests first'); exit 2 }}",
+            marker.display(),
+            marker.display()
+        );
+        #[cfg(unix)]
+        let stop_once = format!(
+            "if [ -f '{}' ]; then exit 0; else touch '{}'; echo 'run tests first' >&2; exit 2; fi",
+            marker.display(),
+            marker.display()
+        );
+
+        let hooks = crate::LifecycleHooks {
+            pre_tool_use: vec![crate::HookRule {
+                matcher: Some("blocked_tool".into()),
+                command: pre_block.into(),
+                timeout_secs: Some(10),
+            }],
+            post_tool_use: vec![crate::HookRule {
+                matcher: Some("record".into()),
+                command: post_note.into(),
+                timeout_secs: Some(10),
+            }],
+            stop: vec![crate::HookRule {
+                matcher: None,
+                command: stop_once,
+                timeout_secs: Some(10),
+            }],
+        };
+
+        struct DummyBlocked;
+        #[async_trait]
+        impl Tool for DummyBlocked {
+            fn name(&self) -> &str {
+                "blocked_tool"
+            }
+            fn description(&self) -> &str {
+                "Blocked by PreToolUse hook"
+            }
+            fn parameters(&self) -> Value {
+                json!({"type": "object"})
+            }
+            async fn run(&self, _: Value, _: &ToolContext) -> ToolOutput {
+                ToolOutput::ok("should never run")
+            }
+        }
+
+        let inner = Scripted::new(vec![
+            round(vec![
+                AgentEvent::ToolCall(call("c1", "blocked_tool")),
+                AgentEvent::ToolCall(call("c2", "record")),
+            ]),
+            // First attempt to finish -> blocked by Stop hook.
+            round(vec![AgentEvent::TextDelta("initial done".into())]),
+            // Second attempt after Stop hook feedback -> allowed.
+            round(vec![AgentEvent::TextDelta("verified done".into())]),
+        ]);
+
+        let mut turn = Turn::of(inner.clone(), Arc::new(Recording::default()))
+            .options(AgentOptions::in_directory(dir.path()))
+            .hooks(hooks);
+        turn.tools.push(Arc::new(DummyBlocked));
+        let events = turn.run("exercise hooks").await;
+
+        assert_eq!(inner.requests().len(), 3, "stop hook should trigger 1 extra round");
+        let c1 = events.iter().find_map(|ev| match ev {
+            AgentEvent::ToolResult { result, .. } if result.id == "c1" => Some(result),
+            _ => None,
+        });
+        assert!(
+            c1.is_some_and(|r| r.is_error && r.output.contains("policy blocked")),
+            "PreToolUse hook should block c1: {c1:?}"
+        );
+        let c2 = events.iter().find_map(|ev| match ev {
+            AgentEvent::ToolResult { result, .. } if result.id == "c2" => Some(result),
+            _ => None,
+        });
+        assert!(
+            c2.is_some_and(|r| !r.is_error && r.output.contains("lint passed")),
+            "PostToolUse hook should append feedback to c2: {c2:?}"
+        );
+        assert!(matches!(events.last(), Some(AgentEvent::TurnComplete { .. })));
     }
 }
 

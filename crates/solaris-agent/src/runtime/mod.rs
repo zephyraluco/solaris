@@ -464,15 +464,15 @@ fn build_completion(core: &Core, started_at: std::time::Instant) -> TurnCompleti
         model,
     }
 }
-fn publish(
+async fn publish(
     core: &Core,
     task_id: Option<u64>,
     mode: crate::Mode,
     event: AgentEvent,
 ) -> RuntimeEvent {
-    publish_with_meta(core, task_id, mode, event, None, None)
+    publish_with_meta(core, task_id, mode, event, None, None).await
 }
-fn publish_with_meta(
+async fn publish_with_meta(
     core: &Core,
     task_id: Option<u64>,
     mode: crate::Mode,
@@ -480,20 +480,51 @@ fn publish_with_meta(
     prompt: Option<String>,
     completion: Option<TurnCompletion>,
 ) -> RuntimeEvent {
-    refresh(
-        core,
-        if event.is_terminal() { None } else { task_id },
-        (!event.is_terminal() && task_id.is_some()).then_some(mode),
+    // Streaming text/thinking deltas never mutate session metadata (context
+    // window, active tasks, billing, model, or mode), so skip full snapshot
+    // refresh on the hot delta path.
+    let is_streaming_delta = matches!(
+        event,
+        AgentEvent::TextDelta(_) | AgentEvent::ThinkingDelta(_)
     );
+    if !is_streaming_delta {
+        refresh(
+            core,
+            if event.is_terminal() { None } else { task_id },
+            (!event.is_terminal() && task_id.is_some()).then_some(mode),
+        );
+    }
     let mut event = event;
     let journal = core
         .view
         .read()
         .unwrap_or_else(|p| p.into_inner())
         .journal();
-    let persisted = journal.as_ref().map(|journal| {
-        journal.publish_runtime_event(task_id, &event, prompt.clone(), completion.clone())
-    });
+    // Offload synchronous SQLite WAL transactions to Tokio's blocking pool so
+    // streaming turns and concurrent subagents never stall async worker threads.
+    let persisted = match journal {
+        Some(journal) => {
+            let persisted_event = event.clone();
+            let persisted_prompt = prompt.clone();
+            let persisted_completion = completion.clone();
+            let result = tokio::task::spawn_blocking(move || {
+                journal.publish_runtime_event(
+                    task_id,
+                    &persisted_event,
+                    persisted_prompt,
+                    persisted_completion,
+                )
+            })
+            .await;
+            Some(match result {
+                Ok(inner) => inner,
+                Err(error) => Err(crate::StoreError::Invalid(format!(
+                    "event persistence task failed: {error}"
+                ))),
+            })
+        }
+        None => None,
+    };
     let mut history = core.history.lock().unwrap_or_else(|p| p.into_inner());
     let mut snapshot = core.snapshot.write().unwrap_or_else(|p| p.into_inner());
     let sequence = match persisted {
@@ -529,13 +560,51 @@ fn publish_with_meta(
     let _ = core.events.send(event.clone());
     event
 }
+/// Maximum immediately-ready streaming chunks coalesced into one durable event.
+const MAX_COALESCE_CHUNKS: usize = 64;
+
 struct Active {
     id: u64,
     mode: crate::Mode,
     stream: AgentEventStream,
+    /// One lookahead slot used when coalescing adjacent streaming deltas hits a
+    /// non-matching event.
+    pending: Option<AgentEvent>,
+    /// Set once `stream` returns `None` during lookahead coalescing.
+    stream_ended: bool,
     output: Option<tokio::sync::mpsc::UnboundedSender<RuntimeEvent>>,
     terminal: Option<(AgentEvent, Option<TurnCompletion>)>,
     turn_started_at: std::time::Instant,
+}
+
+fn coalesce_ready_deltas(run: &mut Active, event: &mut AgentEvent) {
+    use futures::FutureExt;
+
+    if !matches!(
+        event,
+        AgentEvent::TextDelta(_) | AgentEvent::ThinkingDelta(_)
+    ) {
+        return;
+    }
+    for _ in 0..MAX_COALESCE_CHUNKS {
+        let Some(next) = run.stream.next().now_or_never() else {
+            break;
+        };
+        let Some(next_event) = next else {
+            run.stream_ended = true;
+            break;
+        };
+        match (&mut *event, next_event) {
+            (AgentEvent::TextDelta(acc), AgentEvent::TextDelta(chunk)) => acc.push_str(&chunk),
+            (AgentEvent::ThinkingDelta(acc), AgentEvent::ThinkingDelta(chunk)) => {
+                acc.push_str(&chunk)
+            }
+            (_, other) => {
+                run.pending = Some(other);
+                break;
+            }
+        }
+    }
 }
 async fn serve(
     weak: std::sync::Weak<Core>,
@@ -588,6 +657,8 @@ async fn serve(
                     id: next_id,
                     mode,
                     stream: agent.run_pending(mode),
+                    pending: None,
+                    stream_ended: false,
                     output: None,
                     terminal: None,
                     turn_started_at: std::time::Instant::now(),
@@ -629,13 +700,25 @@ async fn serve(
                             id: next_id,
                             mode,
                             stream,
+                            pending: None,
+                            stream_ended: false,
                             output: output.clone(),
                             terminal: None,
                             turn_started_at: std::time::Instant::now(),
                         });
                         refresh(&core, Some(next_id), Some(mode));
-                        let event=publish_with_meta(&core,Some(next_id),mode,AgentEvent::Status("working".into()),Some(display),None);
-                        if let Some(output)=&output {let _=output.send(event);}
+                        let event = publish_with_meta(
+                            &core,
+                            Some(next_id),
+                            mode,
+                            AgentEvent::Status("working".into()),
+                            Some(display),
+                            None,
+                        )
+                        .await;
+                        if let Some(output) = &output {
+                            let _ = output.send(event);
+                        }
                     }
                     RuntimeCommand::Cancel => agent.cancel_handle().cancel(),
                     RuntimeCommand::PreparedSteer { text } => result=agent.jobs().enqueue(&agent.session_id(),&text,false,agent.journal()).map_err(|error|error.to_string()),
@@ -659,6 +742,8 @@ async fn serve(
                                 id: next_id,
                                 mode,
                                 stream,
+                                pending: None,
+                                stream_ended: false,
                                 output,
                                 terminal: None,
                                 turn_started_at: std::time::Instant::now(),
@@ -677,7 +762,7 @@ async fn serve(
                 let state = core.snapshot.read().unwrap_or_else(|p| p.into_inner()).clone();
                 match event {
                     Ok(event) => {
-                        let event = publish(&core, active.as_ref().map(|run|run.id), state.mode, event);
+                        let event = publish(&core, active.as_ref().map(|run|run.id), state.mode, event).await;
                         if let Some(run) = &active && let Some(output) = &run.output { let _ = output.send(event); }
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
@@ -690,7 +775,8 @@ async fn serve(
                             AgentEvent::Status(format!(
                                 "background progress lagged ({skipped} events skipped); consult the child session journal"
                             )),
-                        );
+                        )
+                        .await;
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => {
                         progress = jobs.progress_for(&state.session_id);
@@ -708,12 +794,20 @@ async fn serve(
                 if let Some(run) = active.as_mut() { run.output = None; }
             }
             event = async { match active.as_mut() {
-                Some(active) => active.stream.next().await,
+                Some(active) => {
+                    if let Some(pending) = active.pending.take() {
+                        Some(pending)
+                    } else if active.stream_ended {
+                        None
+                    } else {
+                        active.stream.next().await
+                    }
+                }
                 None => std::future::pending().await,
             }} => {
                 let Some(core) = weak.upgrade() else { break };
                 match event {
-                    Some(event) => {
+                    Some(mut event) => {
                         let Some(run) = active.as_mut() else {
                             continue;
                         };
@@ -723,6 +817,7 @@ async fn serve(
                             run.terminal = Some((event, completion));
                             continue;
                         }
+                        coalesce_ready_deltas(run, &mut event);
                         let completion = if matches!(event, AgentEvent::FollowUp { .. }) {
                             let meta = build_completion(&core, run.turn_started_at);
                             run.turn_started_at = std::time::Instant::now();
@@ -730,7 +825,7 @@ async fn serve(
                         } else {
                             None
                         };
-                        let event = publish_with_meta(&core, Some(run.id), run.mode, event, None, completion);
+                        let event = publish_with_meta(&core, Some(run.id), run.mode, event, None, completion).await;
                         if let Some(output) = &run.output && output.send(event).is_err() { core.view.read().unwrap_or_else(|p| p.into_inner()).cancel_handle().cancel(); }
                     }
                     None => {
@@ -738,7 +833,7 @@ async fn serve(
                             continue;
                         };
                         if let Some((terminal, completion)) = run.terminal {
-                            let event = publish_with_meta(&core, Some(run.id), run.mode, terminal, None, completion);
+                            let event = publish_with_meta(&core, Some(run.id), run.mode, terminal, None, completion).await;
                             if let Some(output) = &run.output { let _ = output.send(event); }
                         }
                         refresh(&core, None, None);
@@ -970,7 +1065,8 @@ mod tests {
                 Some(8),
                 crate::Mode::Default,
                 AgentEvent::TextDelta(index.to_string()),
-            );
+            )
+            .await;
         }
         for sequence in 1..=1500 {
             let event = tokio::time::timeout(std::time::Duration::from_secs(3), observer.next())
@@ -1004,7 +1100,8 @@ mod tests {
                 Some(9),
                 crate::Mode::Default,
                 AgentEvent::TextDelta(index.to_string()),
-            );
+            )
+            .await;
         }
         // Subscribing after all 1500 events have already landed must still page
         // through the entire history without blocking at the 1024-row page limit.
@@ -1027,7 +1124,8 @@ mod tests {
                 None,
                 crate::Mode::Default,
                 AgentEvent::Status("status".into()),
-            );
+            )
+            .await;
         }
         assert!(
             runtime
@@ -1050,7 +1148,8 @@ mod tests {
             Some(1),
             crate::Mode::Default,
             AgentEvent::TextDelta("saved".into()),
-        );
+        )
+        .await;
         let fork = journal.fork(dir.path(), "fixture").unwrap();
         assert_eq!(fork.history().unwrap().1, 1);
         let branch = runtime();
@@ -1277,6 +1376,34 @@ mod tests {
         assert_eq!(snapshot.mode, crate::Mode::Plan);
         assert!(snapshot.task_id.is_none());
         assert_eq!(snapshot.context(crate::Mode::Plan).window, 128_000);
+    }
+
+    #[tokio::test]
+    async fn burst_streaming_deltas_coalesce_and_preserve_following_events() {
+        let stream: AgentEventStream = Box::pin(futures::stream::iter(vec![
+            AgentEvent::TextDelta("hel".into()),
+            AgentEvent::TextDelta("lo ".into()),
+            AgentEvent::TextDelta("world".into()),
+            AgentEvent::Status("done".into()),
+        ]));
+        let mut active = Active {
+            id: 1,
+            mode: crate::Mode::Default,
+            stream,
+            pending: None,
+            stream_ended: false,
+            output: None,
+            terminal: None,
+            turn_started_at: std::time::Instant::now(),
+        };
+
+        let mut first = active.stream.next().await.expect("first delta");
+        coalesce_ready_deltas(&mut active, &mut first);
+        assert!(matches!(first, AgentEvent::TextDelta(ref text) if text == "hello world"));
+        assert!(matches!(
+            active.pending,
+            Some(AgentEvent::Status(ref status)) if status == "done"
+        ));
     }
 }
 

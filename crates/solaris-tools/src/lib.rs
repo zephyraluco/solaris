@@ -19,6 +19,7 @@
 pub mod changes;
 mod diff;
 pub mod environment;
+mod file_state;
 mod filesystem;
 mod mutation_queue;
 mod output;
@@ -31,7 +32,9 @@ pub mod tools;
 mod truncate;
 
 pub use diff::{Edit, EditError};
+pub use file_state::ReadFileState;
 pub use mutation_queue::FileMutationQueue;
+pub use process::kill_tree;
 pub use registry::{BUILTIN_TOOLS, SHELL_TOOL, ToolRegistry, ToolSelection};
 pub use runner::{CommandOutput, CommandRunner, LocalRunner};
 pub use tool::{Cancel, ExecutionMode, Tool, ToolContext, ToolOutput, optional_string_arg};

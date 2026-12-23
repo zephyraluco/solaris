@@ -134,6 +134,7 @@ pub struct Agent {
     follow_up: Queue,
     resources: Arc<RwLock<ResourceSnapshot>>,
     validators: crate::execution::ValidatorCache,
+    file_state: Arc<solaris_tools::ReadFileState>,
 }
 
 impl Agent {
@@ -214,6 +215,7 @@ impl Agent {
             follow_up,
             resources,
             validators: Default::default(),
+            file_state: Arc::new(solaris_tools::ReadFileState::new()),
         };
         agent.rebuild_prompts();
         agent
@@ -350,6 +352,7 @@ impl Agent {
             follow_up: self.follow_up.clone(),
             resources: Arc::clone(&self.resources),
             validators: Arc::clone(&self.validators),
+            file_state: Arc::clone(&self.file_state),
         };
         agent.rebuild_prompts();
         agent
@@ -390,9 +393,11 @@ impl Agent {
     /// model would be sent, which is the part that costs money to carry.
     pub fn clear(&self) {
         self.conversation.clear();
+        self.file_state.clear();
     }
     pub(crate) fn clear_checked(&self) -> Result<(), String> {
         self.conversation.clear();
+        self.file_state.clear();
         self.conversation.error().map_or(Ok(()), Err)
     }
 
@@ -625,45 +630,30 @@ impl Agent {
     /// Build the effective tool approver for a turn in `mode`.
     ///
     /// A session-level `ReadOnly` execution profile acts as a hard ceiling that
-    /// no mode can relax. Otherwise, the mode chooses the approval policy:
-    /// - `Plan`: read-only ceiling (mutating calls denied).
-    /// - `Default`: read-only calls auto-approved; mutating calls ask `fallback`.
-    /// - `Ask`: every tool call (including read-only) asks `fallback`.
-    /// - `Auto`: auto-approves calls without asking `fallback`, while explicit
-    ///   `Deny` rules still reject matching calls.
+    /// no mode can relax. Otherwise, the mode maps directly to its matching
+    /// [`crate::PolicyProfile`]:
+    /// - `Plan` -> `ReadOnly` (read-only allowed; mutating denied).
+    /// - `Default` -> `ConfirmMutations` (read-only allowed; mutating asks `fallback`).
+    /// - `Ask` -> `ConfirmAll` (every tool call except `question` asks `fallback`).
+    /// - `Auto` -> `AutoApprove` (auto-approves by default; explicit `Ask`/`Deny`
+    ///   rules still apply).
     fn turn_approver(&self, mode: Mode) -> Arc<dyn Approver> {
-        let (profile, fallback) =
-            if self.options.execution.profile == crate::PolicyProfile::ReadOnly {
-                (
-                    crate::PolicyProfile::ReadOnly,
-                    Arc::clone(&self.options.approver),
-                )
-            } else {
-                match mode {
-                    Mode::Plan => (
-                        crate::PolicyProfile::ReadOnly,
-                        Arc::clone(&self.options.approver),
-                    ),
-                    Mode::Default => (
-                        crate::PolicyProfile::Ask,
-                        Arc::clone(&self.options.approver),
-                    ),
-                    Mode::Ask => (
-                        crate::PolicyProfile::Trusted,
-                        Arc::clone(&self.options.approver),
-                    ),
-                    Mode::Auto => (
-                        crate::PolicyProfile::Trusted,
-                        Arc::new(AlwaysApprove) as Arc<dyn Approver>,
-                    ),
-                }
-            };
+        let profile = if self.options.execution.profile == crate::PolicyProfile::ReadOnly {
+            crate::PolicyProfile::ReadOnly
+        } else {
+            match mode {
+                Mode::Plan => crate::PolicyProfile::ReadOnly,
+                Mode::Default => crate::PolicyProfile::ConfirmMutations,
+                Mode::Ask => crate::PolicyProfile::ConfirmAll,
+                Mode::Auto => crate::PolicyProfile::AutoApprove,
+            }
+        };
         Arc::new(crate::PolicyApprover {
             profile,
             read_only_tools: self.read_only_tools.clone(),
             cwd: self.options.cwd.clone(),
             rules: self.options.execution.rules.clone(),
-            fallback,
+            fallback: Arc::clone(&self.options.approver),
         })
     }
 
@@ -771,7 +761,15 @@ impl Agent {
         };
         let mut turn_options = self.options.clone();
         turn_options.approver = self.turn_approver(mode);
-        let services = self.services.clone();
+        let mut services = self.services.clone();
+        if services.turn_budget.is_none()
+            && turn_options
+                .execution
+                .max_budget_usd
+                .is_some_and(|cap| cap.is_finite() && cap > 0.0)
+        {
+            services.turn_budget = Some(Arc::new(std::sync::Mutex::new(0.0)));
+        }
         let tools = self.turn_tools(mode);
         let subagent = tools
             .iter()
@@ -824,6 +822,13 @@ impl Agent {
             base_id: cached.header.base_id,
             subagent,
             validators: Arc::clone(&self.validators),
+            file_state: Some(Arc::clone(&self.file_state)),
+            hooks: self
+                .resources
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .hooks
+                .clone(),
         })
     }
 }
