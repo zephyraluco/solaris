@@ -17,11 +17,26 @@ use std::sync::Mutex;
 const TRUNCATED_CALL: &str = "model output was truncated; emit complete tool arguments again";
 const STEP_REPORT: &str = "The maximum number of steps for this run has been reached. Do not call tools. Return a concise report of completed work, findings, verification, remaining tasks and how to continue. State that this is a partial result if work remains.";
 const PHASE_BOUNDARY: &str = "solaris internal phase boundary";
+const LOOP_ABORT_BOUNDARY: &str = "solaris loop guard abort";
+/// Brief grace window when cancelling so active tool cleanup (e.g. killing a
+/// child process tree) can finish before the SDK future is dropped.
+const GRACEFUL_CANCEL_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Boundary {
     Steering,
     Background,
     Compaction,
+}
+
+enum PhaseOutcome {
+    Completed,
+    Handoff(Boundary),
+    ContextOverflow(String),
+    LoopDetected(String),
+    Cancelled,
+    StreamClosed,
+    Failed(String),
 }
 
 /// The exact model connection and tool/header view fixed for one SDK request.
@@ -38,7 +53,7 @@ struct Phase {
     totals: crate::UsageTotals,
     request: Option<RequestSnapshot>,
     text: String,
-    sequential: Option<Arc<tokio::sync::Semaphore>>,
+    tool_lock: Arc<tokio::sync::RwLock<()>>,
     calls: std::collections::HashMap<rig_core::effect::EffectId, ToolCall>,
 }
 #[derive(Clone)]
@@ -81,6 +96,16 @@ impl AgentHook for Policy {
     ) -> CompletionCallAction {
         if self.runner.cancel.is_cancelled() || self.tx.is_closed() {
             return CompletionCallAction::stop("the turn was cancelled");
+        }
+        if self
+            .runner
+            .guard
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .abort_reason()
+            .is_some()
+        {
+            return CompletionCallAction::stop(LOOP_ABORT_BOUNDARY);
         }
         if let Some(error) = self.runner.conversation.error() {
             return CompletionCallAction::stop(error);
@@ -130,15 +155,9 @@ impl AgentHook for Policy {
             .capabilities()
             .context_window
             .unwrap_or(self.runner.context_window);
-        let boundary = if self.runner.steering.has_pending()
-            || !self
-                .runner
-                .jobs
-                .pending_inputs(&self.runner.owner, false)
-                .is_empty()
-        {
+        let boundary = if self.runner.has_pending_steering() {
             Some(Boundary::Steering)
-        } else if !self.runner.jobs.pending(&self.runner.owner).is_empty() {
+        } else if self.runner.has_pending_background() {
             Some(Boundary::Background)
         } else if event.turn > 1 && self.runner.over_budget_tokens(context.tokens.unwrap_or(0)) {
             Some(Boundary::Compaction)
@@ -167,10 +186,7 @@ impl AgentHook for Policy {
             client,
             header: header.clone(),
         });
-        let context = self
-            .runner
-            .conversation
-            .publish_projection(messages, &header, true);
+        let context = self.runner.conversation.mark_projection_sent(&header);
         let _ = self.tx.send(AgentEvent::ContextUsageUpdated {
             context: solaris_backend::ContextUsage {
                 window: capabilities
@@ -227,17 +243,11 @@ impl AgentHook for Policy {
         {
             let _ = self.tx.send(AgentEvent::TextDelta(suffix.into()));
         }
-        let mut sequential = false;
         for part in event.content {
             if let AssistantContent::ToolCall(call) = part {
                 let _ = self.tx.send(AgentEvent::ToolCall(business_call(call)));
-                sequential |= self.runner.tools.iter().any(|tool| {
-                    tool.name() == call.function.name.as_str()
-                        && tool.execution_mode() == ExecutionMode::Sequential
-                });
             }
         }
-        phase.sequential = sequential.then(|| Arc::new(tokio::sync::Semaphore::new(1)));
         if matches!(
             event.finish_reason,
             Some(rig_core::completion::FinishReason::Length)
@@ -420,20 +430,29 @@ impl Serve for ToolBridge {
         let Some(call) = call else {
             return Reply::Outcome(Err(failure("tool dispatch has no correlated call")));
         };
-        let sequential = self
+        let tool_lock = Arc::clone(
+            &self
+                .policy
+                .phase
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .tool_lock,
+        );
+        let is_parallel = self
             .policy
-            .phase
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .sequential
-            .clone();
-        let _permit = match sequential {
-            Some(semaphore) => match semaphore.acquire_owned().await {
-                Ok(permit) => Some(permit),
-                Err(error) => return Reply::Outcome(Err(failure(error))),
-            },
-            None => None,
-        };
+            .runner
+            .tool_index
+            .get(&call.name)
+            .is_some_and(|tool| tool.execution_mode() == ExecutionMode::Parallel);
+        let _read_guard;
+        let _write_guard;
+        if is_parallel {
+            _read_guard = Some(tool_lock.read_owned().await);
+            _write_guard = None;
+        } else {
+            _read_guard = None;
+            _write_guard = Some(tool_lock.write_owned().await);
+        }
         let Some(outcome) = self
             .policy
             .runner
@@ -479,10 +498,16 @@ impl Runner {
         let mut total = Usage::default();
         let mut cost_usd = 0.0;
         let mut force_compaction = false;
+        let mut pending_overflow_error: Option<String> = None;
+
         loop {
             if self.absorb_inputs(false, &tx) {
                 self.model_steps
                     .store(0, std::sync::atomic::Ordering::Relaxed);
+                self.guard
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .reset_failures();
             }
             self.absorb_background(&mut total, &mut cost_usd, &tx);
             if self.cancel.is_cancelled() {
@@ -493,92 +518,259 @@ impl Runner {
                 let _ = tx.send(AgentEvent::Error(error));
                 return;
             }
-            self.compact(force_compaction, &tx, &mut total, &mut cost_usd)
+
+            let compacted = self
+                .compact(force_compaction, &tx, &mut total, &mut cost_usd)
                 .await;
-            let mut base = match self.conversation.native() {
-                Ok(base) => base,
-                Err(error) => {
-                    self.give_up(error.to_string(), &tx);
-                    return;
-                }
-            };
-            let phase = Arc::new(Mutex::new(Phase::default()));
-            let policy = Policy {
-                runner: Arc::clone(self),
-                tx: tx.clone(),
-                phase: Arc::clone(&phase),
-            };
-            let handlers = rig_agent::handlers::Handlers::default();
-            if let Err(error) = handlers.register("model", policy.clone()) {
-                self.give_up(error.to_string(), &tx);
+            if let Some(overflow_error) = pending_overflow_error.take()
+                && !compacted
+            {
+                // Compaction could not shrink the conversation further; do
+                // not resend the exact same overflowing request.
+                self.give_up(overflow_error, &tx);
                 return;
             }
-            let mut builder = AgentBuilder::over_handlers(handlers, "session", "model".into())
-                .preamble(&self.system)
-                .memory(self.conversation.storage())
-                .conversation("conversation")
-                .add_hook(policy)
-                .record_to(crate::storage::recording::ExecutionRecorder::new(
-                    Arc::clone(&self.conversation),
-                ));
-            let server = rig_agent::tool::server::ToolServer::new().run();
-            for tool in &self.tools {
-                let bridge = ToolBridge {
-                    spec: self
-                        .specs
-                        .iter()
-                        .find(|spec| spec.name == tool.name())
-                        .expect("registered tool specification")
-                        .clone(),
-                    policy: Policy {
-                        runner: Arc::clone(self),
-                        tx: tx.clone(),
-                        phase: Arc::clone(&phase),
-                    },
-                };
-                let registered =
-                    match rig_agent::tool::registry::RegisteredTool::from_handler(bridge) {
-                        Ok(tool) => tool,
-                        Err(error) => {
-                            self.give_up(error.to_string(), &tx);
+            force_compaction = false;
+
+            let (outcome, phase_totals) = self.run_phase(&prompt, &tx).await;
+            total = total.merge(phase_totals.usage);
+            cost_usd += phase_totals.cost_usd;
+
+            match outcome {
+                PhaseOutcome::StreamClosed => return,
+                PhaseOutcome::Cancelled => {
+                    self.conversation.refresh();
+                    self.give_up("the turn was cancelled".into(), &tx);
+                    return;
+                }
+                PhaseOutcome::LoopDetected(reason) => {
+                    self.conversation.refresh();
+                    self.give_up_with_reason(crate::StopReason::LoopDetected, reason, &tx);
+                    return;
+                }
+                PhaseOutcome::ContextOverflow(message) => {
+                    self.conversation.refresh();
+                    let can_recover = self.compaction.enabled && {
+                        let mut guard = self.guard.lock().unwrap_or_else(|p| p.into_inner());
+                        guard.try_overflow_retry() && guard.try_compaction()
+                    };
+                    if can_recover {
+                        let _ = tx.send(AgentEvent::Status(
+                            "context window exceeded — compacting and retrying".into(),
+                        ));
+                        force_compaction = true;
+                        pending_overflow_error = Some(message);
+                        continue;
+                    }
+                    self.give_up(message, &tx);
+                    return;
+                }
+                PhaseOutcome::Failed(message) => {
+                    self.conversation.refresh();
+                    self.give_up(message, &tx);
+                    return;
+                }
+                PhaseOutcome::Completed | PhaseOutcome::Handoff(_) => {
+                    let handed_off = matches!(outcome, PhaseOutcome::Handoff(_));
+                    if matches!(outcome, PhaseOutcome::Handoff(Boundary::Compaction)) {
+                        let allowed = self
+                            .guard
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .try_compaction();
+                        if !allowed {
+                            self.give_up(
+                                "context remains over budget after repeated compactions".into(),
+                                &tx,
+                            );
                             return;
                         }
-                    };
-                server.add_registered_tool(registered);
-            }
-            builder = builder.tool_server_handle(server);
-            let agent = builder.build();
-            let projection_guard = self.conversation.projecting();
-            let (run, mut events) = agent
-                .prompt(&prompt)
-                .max_turns(usize::MAX)
-                .tool_concurrency(self.max_parallel)
-                .run_channel();
-            tokio::pin!(run);
-            let mut events_open = true;
-            let result = loop {
-                tokio::select! {
-                    biased;
-                    _ = wait_for_cancel(&self.cancel) => { self.give_up("the turn was cancelled".into(), &tx); return; },
-                    _ = tx.closed() => return,
-                    result = &mut run => break result,
-                    event = events.next(), if events_open => { events_open = event.is_some(); },
+                        force_compaction = true;
+                    } else {
+                        self.guard
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .note_phase_progress();
+                    }
+
+                    self.conversation.refresh();
+                    self.emit_context(&tx);
+                    let notifications = self.absorb_background(&mut total, &mut cost_usd, &tx);
+                    let received_input = self.absorb_inputs(!handed_off, &tx);
+                    let background = notifications || received_input;
+                    let mut inputs = self.steering.drain();
+                    for text in &inputs {
+                        let _ = tx.send(AgentEvent::Steered { text: text.clone() });
+                    }
+                    if inputs.is_empty() && !background && !handed_off {
+                        inputs = self.follow_up.drain();
+                        for prompt in &inputs {
+                            let _ = tx.send(AgentEvent::FollowUp {
+                                prompt: prompt.clone(),
+                            });
+                        }
+                    }
+                    if !inputs.is_empty() {
+                        prompt = inputs.join("\n\n");
+                    } else if background {
+                        prompt = String::new();
+                    } else if handed_off {
+                        prompt = "Continue the current task using the available context.".into();
+                    } else {
+                        *self.outcome.lock().unwrap_or_else(|p| p.into_inner()) = Some(
+                            if self.steps.is_some_and(|steps| {
+                                self.model_steps.load(std::sync::atomic::Ordering::Relaxed)
+                                    >= steps.get()
+                            }) {
+                                crate::StopReason::StepLimit
+                            } else {
+                                crate::StopReason::Completed
+                            },
+                        );
+                        let _ = tx.send(AgentEvent::TurnComplete {
+                            usage: total,
+                            cost_usd,
+                        });
+                        return;
+                    }
+                    if received_input || !inputs.is_empty() {
+                        self.model_steps
+                            .store(0, std::sync::atomic::Ordering::Relaxed);
+                        self.guard
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .reset_failures();
+                    }
                 }
+            }
+        }
+    }
+
+    async fn run_phase(
+        self: &Arc<Self>,
+        prompt: &str,
+        tx: &UnboundedSender<AgentEvent>,
+    ) -> (PhaseOutcome, crate::UsageTotals) {
+        let mut base = match self.conversation.native() {
+            Ok(base) => base,
+            Err(error) => return (PhaseOutcome::Failed(error.to_string()), Default::default()),
+        };
+        let phase = Arc::new(Mutex::new(Phase::default()));
+        let policy = Policy {
+            runner: Arc::clone(self),
+            tx: tx.clone(),
+            phase: Arc::clone(&phase),
+        };
+        let handlers = rig_agent::handlers::Handlers::default();
+        if let Err(error) = handlers.register("model", policy.clone()) {
+            return (PhaseOutcome::Failed(error.to_string()), Default::default());
+        }
+        let mut builder = AgentBuilder::over_handlers(handlers, "session", "model".into())
+            .preamble(&self.system)
+            .memory(self.conversation.storage())
+            .conversation("conversation")
+            .add_hook(policy)
+            .record_to(crate::storage::recording::ExecutionRecorder::new(
+                Arc::clone(&self.conversation),
+            ));
+        let server = rig_agent::tool::server::ToolServer::new().run();
+        for tool in &self.tools {
+            let bridge = ToolBridge {
+                spec: self
+                    .specs
+                    .iter()
+                    .find(|spec| spec.name == tool.name())
+                    .expect("registered tool specification")
+                    .clone(),
+                policy: Policy {
+                    runner: Arc::clone(self),
+                    tx: tx.clone(),
+                    phase: Arc::clone(&phase),
+                },
             };
-            let boundary = phase.lock().unwrap_or_else(|p| p.into_inner()).boundary;
-            let handed_off = match result {
-                Ok(_) => false,
+            let registered = match rig_agent::tool::registry::RegisteredTool::from_handler(bridge) {
+                Ok(tool) => tool,
+                Err(error) => return (PhaseOutcome::Failed(error.to_string()), Default::default()),
+            };
+            server.add_registered_tool(registered);
+        }
+        builder = builder.tool_server_handle(server);
+        let agent = builder.build();
+        let projection_guard = self.conversation.projecting();
+        let (run, mut events) = agent
+            .prompt(prompt)
+            .max_turns(usize::MAX)
+            .tool_concurrency(self.max_parallel)
+            .run_channel();
+        tokio::pin!(run);
+        let mut events_open = true;
+        let result = loop {
+            tokio::select! {
+                biased;
+                _ = wait_for_cancel(&self.cancel) => {
+                    // Allow in-flight tools a brief grace window to observe
+                    // cancellation and finish cleanup (such as killing child
+                    // process trees) before dropping the SDK future.
+                    let deadline = tokio::time::sleep(GRACEFUL_CANCEL_TIMEOUT);
+                    tokio::pin!(deadline);
+                    loop {
+                        tokio::select! {
+                            biased;
+                            _ = tx.closed() => {
+                                drop(projection_guard);
+                                let totals = phase.lock().unwrap_or_else(|p| p.into_inner()).totals;
+                                return (PhaseOutcome::StreamClosed, totals);
+                            }
+                            _ = &mut deadline => break,
+                            _ = &mut run => break,
+                            event = events.next(), if events_open => {
+                                events_open = event.is_some();
+                            }
+                        }
+                    }
+                    drop(projection_guard);
+                    let totals = phase.lock().unwrap_or_else(|p| p.into_inner()).totals;
+                    return (PhaseOutcome::Cancelled, totals);
+                }
+                _ = tx.closed() => {
+                    drop(projection_guard);
+                    let totals = phase.lock().unwrap_or_else(|p| p.into_inner()).totals;
+                    return (PhaseOutcome::StreamClosed, totals);
+                }
+                result = &mut run => break result,
+                event = events.next(), if events_open => { events_open = event.is_some(); },
+            }
+        };
+        drop(projection_guard);
+
+        let totals = phase.lock().unwrap_or_else(|p| p.into_inner()).totals;
+        let boundary = phase.lock().unwrap_or_else(|p| p.into_inner()).boundary;
+        let outcome = match (boundary, result) {
+            (_, Ok(_)) => PhaseOutcome::Completed,
+            (_, Err(rig_agent::completion::PromptError::Cancelled { reason, .. }))
+                if reason == LOOP_ABORT_BOUNDARY =>
+            {
+                let reason = self
+                    .guard
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .abort_reason()
+                    .unwrap_or("stopped after repeated identical tool failures")
+                    .to_owned();
+                PhaseOutcome::LoopDetected(reason)
+            }
+            (
+                Some(boundary),
                 Err(rig_agent::completion::PromptError::Cancelled {
                     chat_history,
                     reason,
-                }) if boundary.is_some() && reason == PHASE_BOUNDARY => {
-                    if self.cancel.is_cancelled() {
-                        self.give_up("the turn was cancelled".into(), &tx);
-                        return;
-                    }
-                    if tx.is_closed() {
-                        return;
-                    }
+                }),
+            ) if reason == PHASE_BOUNDARY => {
+                if self.cancel.is_cancelled() {
+                    PhaseOutcome::Cancelled
+                } else if tx.is_closed() {
+                    PhaseOutcome::StreamClosed
+                } else {
                     // Cancellation canonicalizes adjacent user messages. Preserve
                     // the SDK's raw request-boundary view so original message IDs
                     // and the saved prefix remain intact, and verify both views
@@ -588,83 +780,39 @@ impl Runner {
                         .unwrap_or_else(|p| p.into_inner())
                         .checkpoint
                         .take();
-                    let Some(checkpoint) = checkpoint else {
-                        self.give_up("SDK phase boundary has no checkpoint".into(), &tx);
-                        return;
-                    };
-                    if rig_core::conversation::pairing::repair(checkpoint.clone()).messages
-                        != chat_history
-                    {
-                        self.give_up(
-                            "SDK phase checkpoint does not match its cancellation history".into(),
-                            &tx,
-                        );
-                        return;
+                    match checkpoint {
+                        None => PhaseOutcome::Failed("SDK phase boundary has no checkpoint".into()),
+                        Some(checkpoint)
+                            if rig_core::conversation::pairing::repair(checkpoint.clone())
+                                .messages
+                                != chat_history =>
+                        {
+                            PhaseOutcome::Failed(
+                                "SDK phase checkpoint does not match its cancellation history"
+                                    .into(),
+                            )
+                        }
+                        Some(checkpoint) => {
+                            match self.conversation.commit_phase(&mut base, checkpoint) {
+                                Ok(()) => PhaseOutcome::Handoff(boundary),
+                                Err(error) => {
+                                    self.conversation.failed(&error);
+                                    PhaseOutcome::Failed(error)
+                                }
+                            }
+                        }
                     }
-                    if let Err(error) = self.conversation.commit_phase(&mut base, checkpoint) {
-                        self.conversation.failed(&error);
-                        self.give_up(error, &tx);
-                        return;
-                    }
-                    true
-                }
-                Err(error) => {
-                    drop(projection_guard);
-                    self.conversation.refresh();
-                    self.give_up(error.to_string(), &tx);
-                    return;
-                }
-            };
-            drop(projection_guard);
-            force_compaction = handed_off && boundary == Some(Boundary::Compaction);
-            {
-                let phase = phase.lock().unwrap_or_else(|p| p.into_inner());
-                total = total.merge(phase.totals.usage);
-                cost_usd += phase.totals.cost_usd;
-            }
-            self.conversation.refresh();
-            self.emit_context(&tx);
-            let notifications = self.absorb_background(&mut total, &mut cost_usd, &tx);
-            let received_input = self.absorb_inputs(!handed_off, &tx);
-            let background = notifications || received_input;
-            let mut inputs = self.steering.drain();
-            for text in &inputs {
-                let _ = tx.send(AgentEvent::Steered { text: text.clone() });
-            }
-            if inputs.is_empty() && !background && !handed_off {
-                inputs = self.follow_up.drain();
-                for prompt in &inputs {
-                    let _ = tx.send(AgentEvent::FollowUp {
-                        prompt: prompt.clone(),
-                    });
                 }
             }
-            if !inputs.is_empty() {
-                prompt = inputs.join("\n\n");
-            } else if background {
-                prompt = String::new();
-            } else if handed_off {
-                prompt = "Continue the current task using the available context.".into();
-            } else {
-                *self.outcome.lock().unwrap_or_else(|p| p.into_inner()) = Some(
-                    if self.steps.is_some_and(|steps| {
-                        self.model_steps.load(std::sync::atomic::Ordering::Relaxed) >= steps.get()
-                    }) {
-                        crate::StopReason::StepLimit
-                    } else {
-                        crate::StopReason::Completed
-                    },
-                );
-                let _ = tx.send(AgentEvent::TurnComplete {
-                    usage: total,
-                    cost_usd,
-                });
-                return;
+            (_, Err(error)) => {
+                let text = error.to_string();
+                if solaris_backend::is_context_overflow_message(&text) {
+                    PhaseOutcome::ContextOverflow(text)
+                } else {
+                    PhaseOutcome::Failed(text)
+                }
             }
-            if received_input || !inputs.is_empty() {
-                self.model_steps
-                    .store(0, std::sync::atomic::Ordering::Relaxed);
-            }
-        }
+        };
+        (outcome, totals)
     }
 }

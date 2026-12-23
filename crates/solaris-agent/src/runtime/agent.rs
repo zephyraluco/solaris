@@ -413,8 +413,32 @@ impl Agent {
     ///
     /// Returns how many messages the summary replaced, or `None` when there was
     /// nothing worth summarizing or the model would not produce one.
+    #[cfg(test)]
     pub(crate) async fn compact(&self) -> Option<usize> {
-        let _lease = crate::runtime::TurnLease::acquire(Arc::clone(&self.active))?;
+        let lease = crate::runtime::TurnLease::acquire(Arc::clone(&self.active))?;
+        self.compact_with_lease(lease).await
+    }
+
+    /// Acquire the session turn lease synchronously and run manual compaction
+    /// in the background, streaming its single outcome event.
+    pub(crate) fn start_compact(self: &Arc<Self>) -> Option<AgentEventStream> {
+        let lease = crate::runtime::TurnLease::acquire(Arc::clone(&self.active))?;
+        let agent = Arc::clone(self);
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            let outcome = agent.compact_with_lease(lease).await;
+            let event = match outcome {
+                Some(dropped) => crate::AgentEvent::Compacted { dropped },
+                None => crate::AgentEvent::Status("nothing compacted".into()),
+            };
+            let _ = tx.send(event);
+        });
+        Some(Box::pin(futures::stream::unfold(rx, |mut rx| async {
+            rx.recv().await.map(|event| (event, rx))
+        })))
+    }
+
+    async fn compact_with_lease(&self, _lease: crate::runtime::TurnLease) -> Option<usize> {
         let cancel = self.cancel.begin_turn();
         let inner: Arc<dyn solaris_backend::ModelConnector> =
             Arc::new(crate::execution::connection::ExecutionConnector {

@@ -134,6 +134,7 @@ pub(crate) fn start(input: TurnInput) -> AgentEventStream {
         outcome,
         active_tools,
         cached_header: std::sync::Mutex::new(None),
+        guard: std::sync::Mutex::new(LoopGuard::default()),
         questions: options.questions.clone(),
         steps: options.execution.steps,
         model_steps: std::sync::atomic::AtomicU32::new(0),
@@ -191,6 +192,7 @@ struct Runner {
     validators: ValidatorCache,
     active_tools: std::sync::Mutex<std::collections::BTreeSet<String>>,
     cached_header: std::sync::Mutex<Option<crate::context::projection::Header>>,
+    guard: std::sync::Mutex<LoopGuard>,
     approver: Arc<dyn Approver>,
     cwd: PathBuf,
     temp_dir: PathBuf,
@@ -222,14 +224,31 @@ impl Runner {
     /// Report a failed turn. Native checkpoints already retain consistent history;
     /// recovery normalization belongs to session attachment.
     fn give_up(&self, message: String, tx: &UnboundedSender<AgentEvent>) {
-        *self.outcome.lock().unwrap_or_else(|p| p.into_inner()) =
-            Some(if self.cancel.is_cancelled() {
-                crate::StopReason::UserCancelled
-            } else {
-                crate::StopReason::ExecutionError
-            });
+        let reason = if self.cancel.is_cancelled() {
+            crate::StopReason::UserCancelled
+        } else {
+            crate::StopReason::ExecutionError
+        };
+        self.give_up_with_reason(reason, message, tx);
+    }
+
+    fn give_up_with_reason(
+        &self,
+        reason: crate::StopReason,
+        message: String,
+        tx: &UnboundedSender<AgentEvent>,
+    ) {
+        *self.outcome.lock().unwrap_or_else(|p| p.into_inner()) = Some(reason);
         self.emit_context(tx);
         let _ = tx.send(AgentEvent::Error(message));
+    }
+
+    fn has_pending_steering(&self) -> bool {
+        self.steering.has_pending() || !self.jobs.pending_inputs(&self.owner, false).is_empty()
+    }
+
+    fn has_pending_background(&self) -> bool {
+        !self.jobs.pending(&self.owner).is_empty()
     }
 
     fn absorb_inputs(&self, followups: bool, tx: &UnboundedSender<AgentEvent>) -> bool {
@@ -335,6 +354,7 @@ impl Runner {
             self.compaction_policy(),
             self.context_window,
             force,
+            true,
         )
         .await;
         *total = total.merge(outcome.usage);
@@ -663,12 +683,37 @@ impl Runner {
         tx: &UnboundedSender<AgentEvent>,
     ) -> Option<CallOutcome> {
         let started = Instant::now();
-        // A stop that arrived between calls means nothing more should start.
-        let result = if self.cancel.is_cancelled() {
-            ToolResult::error(call, "the turn was cancelled before this call ran").into()
+        // A stop or pending user steering means unstarted sibling calls should
+        // not execute; the model will receive the steering message next round.
+        let (mut result, skipped) = if self.cancel.is_cancelled() {
+            (
+                ToolResult::error(call, "the turn was cancelled before this call ran").into(),
+                true,
+            )
+        } else if self.has_pending_steering() {
+            (
+                ToolResult::error(call, "skipped due to user steering").into(),
+                true,
+            )
         } else {
-            self.run_call(call, tx).await
+            (self.run_call(call, tx).await, false)
         };
+        if !skipped && !self.cancel.is_cancelled() {
+            let check = self
+                .guard
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .record_tool_result(&call.name, &call.input, result.result.is_error);
+            match check {
+                LoopCheck::Continue => {}
+                LoopCheck::Warn(hint) | LoopCheck::Abort(hint) => {
+                    if !result.result.output.is_empty() {
+                        result.result.output.push_str("\n\n");
+                    }
+                    result.result.output.push_str(&hint);
+                }
+            }
+        }
         let elapsed = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
 
         if !result.totals.usage.is_empty() || result.totals.cost_usd != 0.0 {
@@ -745,8 +790,10 @@ impl Stream for EventStream {
 }
 
 mod compaction;
+mod guard;
 use compaction::compact_memory;
 pub(crate) use compaction::compact_now;
+use guard::{LoopCheck, LoopGuard};
 
 #[cfg(test)]
 mod tests {
@@ -2210,7 +2257,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_overflow_preserves_saved_history_and_ends_the_sdk_task() {
+    async fn an_overflow_compacts_and_retries_when_compaction_is_enabled() {
         let inner = Scripted::new(vec![
             // The round the provider refuses.
             vec![AgentEvent::Error(
@@ -2240,17 +2287,20 @@ mod tests {
             .await;
 
         assert!(
-            matches!(events.last(), Some(AgentEvent::Error(message)) if message.contains("too long"))
-        );
-        assert!(
-            !events
+            events
                 .iter()
-                .any(|event| matches!(event, AgentEvent::Compacted { .. }))
+                .any(|event| matches!(event, AgentEvent::Compacted { dropped } if *dropped > 0)),
+            "overflow should trigger forced compaction: {events:?}"
+        );
+        assert_eq!(text(&events), "done");
+        assert!(
+            matches!(events.last(), Some(AgentEvent::TurnComplete { .. })),
+            "recovered turn should complete cleanly: {events:?}"
         );
         assert_eq!(
             inner.requests().len(),
-            1,
-            "SDK failures do not silently restart tasks"
+            3,
+            "overflow round + forced summary + retried prompt"
         );
     }
 
@@ -2369,6 +2419,7 @@ mod tests {
                 },
                 128000,
                 true,
+                false,
             )
             .await;
             assert_eq!(outcome.text.is_some(), success);
@@ -2461,6 +2512,279 @@ mod tests {
             None
         );
         assert_eq!(conversation.snapshot(), before);
+    }
+
+    #[tokio::test]
+    async fn doom_loop_warns_then_aborts_repeated_identical_tool_failures() {
+        struct AlwaysFails;
+        #[async_trait]
+        impl Tool for AlwaysFails {
+            fn name(&self) -> &str {
+                "flaky"
+            }
+            fn description(&self) -> &str {
+                "Always fails"
+            }
+            fn parameters(&self) -> Value {
+                json!({"type": "object"})
+            }
+            async fn run(&self, _: Value, _: &ToolContext) -> ToolOutput {
+                ToolOutput::error("permission denied")
+            }
+        }
+
+        // Script 6 identical failing tool rounds; the guard must warn at 3 and
+        // abort at 5 before round 6 is ever requested.
+        let rounds: Vec<_> = (1..=6)
+            .map(|i| {
+                round(vec![AgentEvent::ToolCall(ToolCall::new(
+                    format!("c{i}"),
+                    "flaky",
+                    json!({"target": "same"}),
+                ))])
+            })
+            .collect();
+        let inner = Scripted::new(rounds);
+        let outcome = Arc::new(std::sync::Mutex::new(None));
+        let turn = Turn::of(inner.clone(), Arc::new(AlwaysFails));
+        let mut stream = start(TurnInput {
+            outcome: Arc::clone(&outcome),
+            owner: "doom-loop".into(),
+            lease: None,
+            inner: inner.clone(),
+            tools: vec![Arc::new(AlwaysFails)],
+            options: AgentOptions::default(),
+            services: Default::default(),
+            cancel: Cancel::new(),
+            steering: Queue::new(),
+            follow_up: Queue::new(),
+            conversation: turn.conversation,
+            system: "sys".into(),
+            prompt: "keep trying".into(),
+            context_window: 100_000,
+            model_key: "test".into(),
+            base_id: "test".into(),
+            subagent: None,
+            validators: Default::default(),
+        });
+        let mut events = Vec::new();
+        while let Some(event) = stream.next().await {
+            events.push(event);
+        }
+
+        assert_eq!(
+            *outcome.lock().unwrap(),
+            Some(crate::StopReason::LoopDetected)
+        );
+        assert_eq!(inner.requests().len(), 5);
+        let tool_results: Vec<&ToolResult> = events
+            .iter()
+            .filter_map(|ev| match ev {
+                AgentEvent::ToolResult { result, .. } => Some(result),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(tool_results.len(), 5);
+        assert!(
+            tool_results[2]
+                .output
+                .contains("Stop repeating this call"),
+            "3rd consecutive failure should inject corrective guidance: {}",
+            tool_results[2].output
+        );
+        assert!(matches!(
+            events.last(),
+            Some(AgentEvent::Error(msg)) if msg.contains("5 consecutive times")
+        ));
+    }
+
+    #[tokio::test]
+    async fn reactive_context_overflow_aborts_cleanly_when_nothing_can_be_compacted() {
+        // Fresh conversation with no prior history: overflow cannot be shrunk by
+        // compaction, so the loop must abort immediately instead of retrying the
+        // exact same request.
+        let inner = Scripted::new(vec![vec![AgentEvent::Error(
+            "context length exceeded: prompt is too long".into(),
+        )]]);
+        let options = AgentOptions {
+            compaction: Compaction {
+                enabled: true,
+                reserve_tokens: 0,
+                keep_recent_tokens: 30,
+            },
+            ..AgentOptions::default()
+        };
+        let events = Turn::of(inner.clone(), Arc::new(Recording::default()))
+            .options(options)
+            .context_window(100_000)
+            .run("single huge prompt")
+            .await;
+
+        assert_eq!(
+            inner.requests().len(),
+            1,
+            "must not resend the exact same overflowing request when compaction drops nothing"
+        );
+        assert!(
+            matches!(events.last(), Some(AgentEvent::Error(msg)) if msg.contains("context length exceeded")),
+            "expected original overflow error: {events:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn steering_skips_remaining_unstarted_tools_in_same_round() {
+        struct SteeringSequential {
+            queue: Queue,
+            runs: AtomicUsize,
+        }
+        #[async_trait]
+        impl Tool for SteeringSequential {
+            fn name(&self) -> &str {
+                "seq"
+            }
+            fn description(&self) -> &str {
+                "Sequential tool that pushes steering on first run"
+            }
+            fn parameters(&self) -> Value {
+                json!({"type": "object"})
+            }
+            fn execution_mode(&self) -> ExecutionMode {
+                ExecutionMode::Sequential
+            }
+            async fn run(&self, _: Value, _: &ToolContext) -> ToolOutput {
+                self.runs.fetch_add(1, Ordering::SeqCst);
+                self.queue.push("stop and do something else");
+                ToolOutput::ok("first ran")
+            }
+        }
+
+        let queue = Queue::new();
+        let tool = Arc::new(SteeringSequential {
+            queue: queue.clone(),
+            runs: AtomicUsize::new(0),
+        });
+        let inner = Scripted::new(vec![
+            round(vec![
+                AgentEvent::ToolCall(call("c1", "seq")),
+                AgentEvent::ToolCall(call("c2", "seq")),
+            ]),
+            round(vec![AgentEvent::TextDelta("pivoted".into())]),
+        ]);
+        let events = Turn::of(inner, tool.clone())
+            .steering(queue)
+            .run("run two tools")
+            .await;
+
+        assert_eq!(
+            tool.runs.load(Ordering::SeqCst),
+            1,
+            "second tool in the same round must be skipped once steering arrives"
+        );
+        let skipped = events.iter().any(|ev| {
+            matches!(
+                ev,
+                AgentEvent::ToolResult { result, .. }
+                    if result.id == "c2"
+                        && result.is_error
+                        && result.output.contains("skipped due to user steering")
+            )
+        });
+        assert!(skipped, "expected c2 skipped result: {events:?}");
+        assert!(matches!(events.last(), Some(AgentEvent::TurnComplete { .. })));
+    }
+
+    #[tokio::test]
+    async fn parallel_tools_overlap_while_sequential_tool_runs_exclusively() {
+        struct TrackedTool {
+            name: &'static str,
+            mode: ExecutionMode,
+            active_total: Arc<AtomicUsize>,
+            active_parallel: Arc<AtomicUsize>,
+            parallel_peak: Arc<AtomicUsize>,
+            sequential_saw_overlap: Arc<AtomicUsize>,
+        }
+        #[async_trait]
+        impl Tool for TrackedTool {
+            fn name(&self) -> &str {
+                self.name
+            }
+            fn description(&self) -> &str {
+                "Tracks concurrency overlap"
+            }
+            fn parameters(&self) -> Value {
+                json!({"type": "object"})
+            }
+            fn execution_mode(&self) -> ExecutionMode {
+                self.mode
+            }
+            async fn run(&self, _: Value, _: &ToolContext) -> ToolOutput {
+                let total = self.active_total.fetch_add(1, Ordering::SeqCst) + 1;
+                match self.mode {
+                    ExecutionMode::Parallel => {
+                        let cur = self.active_parallel.fetch_add(1, Ordering::SeqCst) + 1;
+                        self.parallel_peak.fetch_max(cur, Ordering::SeqCst);
+                        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+                        self.active_parallel.fetch_sub(1, Ordering::SeqCst);
+                    }
+                    ExecutionMode::Sequential => {
+                        if total > 1 {
+                            self.sequential_saw_overlap.fetch_add(1, Ordering::SeqCst);
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                        if self.active_total.load(Ordering::SeqCst) > 1 {
+                            self.sequential_saw_overlap.fetch_add(1, Ordering::SeqCst);
+                        }
+                    }
+                }
+                self.active_total.fetch_sub(1, Ordering::SeqCst);
+                ToolOutput::ok("ok")
+            }
+        }
+
+        let active_total = Arc::new(AtomicUsize::new(0));
+        let active_parallel = Arc::new(AtomicUsize::new(0));
+        let parallel_peak = Arc::new(AtomicUsize::new(0));
+        let sequential_saw_overlap = Arc::new(AtomicUsize::new(0));
+
+        let par_tool: Arc<dyn Tool> = Arc::new(TrackedTool {
+            name: "par",
+            mode: ExecutionMode::Parallel,
+            active_total: Arc::clone(&active_total),
+            active_parallel: Arc::clone(&active_parallel),
+            parallel_peak: Arc::clone(&parallel_peak),
+            sequential_saw_overlap: Arc::clone(&sequential_saw_overlap),
+        });
+        let seq_tool: Arc<dyn Tool> = Arc::new(TrackedTool {
+            name: "seq",
+            mode: ExecutionMode::Sequential,
+            active_total: Arc::clone(&active_total),
+            active_parallel: Arc::clone(&active_parallel),
+            parallel_peak: Arc::clone(&parallel_peak),
+            sequential_saw_overlap: Arc::clone(&sequential_saw_overlap),
+        });
+
+        let inner = Scripted::new(vec![
+            round(vec![
+                AgentEvent::ToolCall(call("p1", "par")),
+                AgentEvent::ToolCall(call("p2", "par")),
+                AgentEvent::ToolCall(call("s1", "seq")),
+            ]),
+            round(vec![AgentEvent::TextDelta("done".into())]),
+        ]);
+        let mut turn = Turn::of(inner, par_tool);
+        turn.tools.push(seq_tool);
+        let events = turn.run("mixed concurrency").await;
+
+        assert!(matches!(events.last(), Some(AgentEvent::TurnComplete { .. })));
+        assert_eq!(
+            sequential_saw_overlap.load(Ordering::SeqCst),
+            0,
+            "sequential tool must never overlap with any other tool"
+        );
+        assert!(
+            parallel_peak.load(Ordering::SeqCst) >= 2,
+            "parallel tools in a mixed round should still overlap under RwLock"
+        );
     }
 }
 

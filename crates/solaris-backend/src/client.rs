@@ -261,21 +261,26 @@ impl Backend {
     }
 
     pub(crate) fn describe_error(&self, report: &rig_core::error::ErrorReport) -> BackendError {
+        let raw = report.provider_response_body().unwrap_or(&report.message);
         let text = if let Some(status) = report
             .http_status
             .and_then(|code| reqwest::StatusCode::from_u16(code).ok())
         {
-            http::describe(
-                status,
-                report.provider_response_body().unwrap_or(&report.message),
-                &self.endpoint.name,
-                self.endpoint.env_keys,
-            )
+            http::describe(status, raw, &self.endpoint.name, self.endpoint.env_keys)
         } else {
             format!("could not reach {}: {}", self.endpoint.name, report.message)
         };
-        if report.is_context_overflow() {
-            BackendError::new(format!("context length exceeded: {text}"))
+        if report.is_context_overflow() || crate::is_context_overflow_message(raw) {
+            BackendError::with_kind(
+                crate::BackendErrorKind::ContextOverflow,
+                format!("context length exceeded: {text}"),
+            )
+        } else if matches!(report.http_status, Some(401 | 403)) {
+            BackendError::with_kind(crate::BackendErrorKind::Unauthorized, text)
+        } else if report.http_status == Some(402) {
+            BackendError::with_kind(crate::BackendErrorKind::PaymentRequired, text)
+        } else if report.http_status == Some(429) {
+            BackendError::with_kind(crate::BackendErrorKind::RateLimited, text)
         } else {
             BackendError::new(text)
         }

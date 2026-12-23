@@ -23,6 +23,7 @@ pub enum JobStatus {
 pub enum StopReason {
     Completed,
     StepLimit,
+    LoopDetected,
     ExecutionError,
     UserCancelled,
     Shutdown,

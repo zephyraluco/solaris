@@ -379,7 +379,7 @@ impl SessionRuntime {
             return Err("use a runtime command after session startup".into());
         }
         operation(&self.view())?;
-        refresh(&self.core, None, crate::Mode::Default);
+        refresh(&self.core, None, None);
         Ok(())
     }
     /// Attach a journal before the session starts.
@@ -416,12 +416,7 @@ impl SessionRuntime {
         self.view().follow_up_handle().has_pending()
     }
 }
-fn receiver(rx: tokio::sync::mpsc::UnboundedReceiver<AgentEvent>) -> AgentEventStream {
-    Box::pin(futures::stream::unfold(rx, |mut rx| async {
-        rx.recv().await.map(|event| (event, rx))
-    }))
-}
-fn refresh(core: &Core, task_id: Option<u64>, mode: crate::Mode) {
+fn refresh(core: &Core, task_id: Option<u64>, mode: Option<crate::Mode>) {
     let view = core.view.read().unwrap_or_else(|p| p.into_inner());
     // Compute services before taking the UI snapshot lock: Jobs may be waiting
     // for persistence, but drawing must still be able to read the previous view.
@@ -440,7 +435,7 @@ fn refresh(core: &Core, task_id: Option<u64>, mode: crate::Mode) {
     }
     snapshot.task_id = task_id;
     snapshot.model = view.model().into();
-    if task_id.is_some() {
+    if let Some(mode) = mode {
         snapshot.mode = mode;
     }
     snapshot.label = view.label().into();
@@ -485,7 +480,11 @@ fn publish_with_meta(
     prompt: Option<String>,
     completion: Option<TurnCompletion>,
 ) -> RuntimeEvent {
-    refresh(core, if event.is_terminal() { None } else { task_id }, mode);
+    refresh(
+        core,
+        if event.is_terminal() { None } else { task_id },
+        (!event.is_terminal() && task_id.is_some()).then_some(mode),
+    );
     let mut event = event;
     let journal = core
         .view
@@ -634,7 +633,7 @@ async fn serve(
                             terminal: None,
                             turn_started_at: std::time::Instant::now(),
                         });
-                        refresh(&core, Some(next_id), mode);
+                        refresh(&core, Some(next_id), Some(mode));
                         let event=publish_with_meta(&core,Some(next_id),mode,AgentEvent::Status("working".into()),Some(display),None);
                         if let Some(output)=&output {let _=output.send(event);}
                     }
@@ -654,33 +653,23 @@ async fn serve(
                     }
                     RuntimeCommand::Compact if !busy => {
                         let mode = core.snapshot.read().unwrap_or_else(|p| p.into_inner()).mode;
-                        next_id += 1;
-                        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-                        let (started, ready) = tokio::sync::oneshot::channel();
-                        tokio::spawn(async move {
-                            let work = agent.compact();
-                            tokio::pin!(work);
-                            let first = futures::future::poll_fn(|cx| std::task::Poll::Ready(std::future::Future::poll(work.as_mut(), cx))).await;
-                            let _ = started.send(());
-                            let outcome = match first { std::task::Poll::Ready(value) => value, std::task::Poll::Pending => work.await };
-                            match outcome {
-                                Some(dropped) => { let _ = tx.send(AgentEvent::Compacted { dropped }); }
-                                None => { let _ = tx.send(AgentEvent::Status("nothing compacted".into())); }
-                            }
-                        });
-                        let _ = ready.await;
-                        active = Some(Active {
-                            id: next_id,
-                            mode,
-                            stream: receiver(rx),
-                            output: output.clone(),
-                            terminal: None,
-                            turn_started_at: std::time::Instant::now(),
-                        });
+                        if let Some(stream) = agent.start_compact() {
+                            next_id += 1;
+                            active = Some(Active {
+                                id: next_id,
+                                mode,
+                                stream,
+                                output,
+                                terminal: None,
+                                turn_started_at: std::time::Instant::now(),
+                            });
+                        } else {
+                            result = Err("session already has an active operation".into());
+                        }
                     }
                     _ => result = Err("session already has an active operation".into()),
                 }
-                refresh(&core, active.as_ref().map(|a| a.id), active.as_ref().map_or(crate::Mode::Default, |a| a.mode));
+                refresh(&core, active.as_ref().map(|a| a.id), active.as_ref().map(|a| a.mode));
                 let _ = accepted.send(result.map(|()|core.snapshot.read().unwrap_or_else(|p|p.into_inner()).clone()));
             }
             event = progress.recv() => {
@@ -725,7 +714,9 @@ async fn serve(
                 let Some(core) = weak.upgrade() else { break };
                 match event {
                     Some(event) => {
-                        let run = active.as_mut().unwrap();
+                        let Some(run) = active.as_mut() else {
+                            continue;
+                        };
                         if event.is_terminal() {
                             let completion = matches!(event, AgentEvent::TurnComplete { .. })
                                 .then(|| build_completion(&core, run.turn_started_at));
@@ -743,12 +734,14 @@ async fn serve(
                         if let Some(output) = &run.output && output.send(event).is_err() { core.view.read().unwrap_or_else(|p| p.into_inner()).cancel_handle().cancel(); }
                     }
                     None => {
-                        let run = active.take().unwrap();
+                        let Some(run) = active.take() else {
+                            continue;
+                        };
                         if let Some((terminal, completion)) = run.terminal {
                             let event = publish_with_meta(&core, Some(run.id), run.mode, terminal, None, completion);
                             if let Some(output) = &run.output { let _ = output.send(event); }
                         }
-                        refresh(&core, None, crate::Mode::Default);
+                        refresh(&core, None, None);
                     }
                 }
             }
@@ -757,7 +750,7 @@ async fn serve(
     let running = active.is_some();
     drop(active);
     if let Some(core) = weak.upgrade() {
-        refresh(&core, None, crate::Mode::Default);
+        refresh(&core, None, None);
         if running && *closed.borrow() {
             core.snapshot
                 .write()
