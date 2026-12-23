@@ -16,7 +16,7 @@ use solaris_tui::components::editor::Editor;
 use solaris_tui::theme::Theme;
 use solaris_tui::util::rect_contains;
 
-use super::approval::{ApprovalOutcome, ApprovalPanel};
+use super::approval::{ApprovalDecision, ApprovalOutcome, ApprovalPanel};
 use super::prompt::{PromptAction, PromptContainer};
 use super::status_bar::StatusBarState;
 use crate::tui::inline::{Inline, InlineOutcome};
@@ -36,7 +36,7 @@ pub(crate) enum BottomAction {
     None,
     Prompt(PromptAction),
     Inline(InlineOutcome),
-    Approval { id: u64, accepted: bool },
+    Approval { id: u64, decision: ApprovalDecision },
     QuestionClosed,
 }
 
@@ -205,8 +205,8 @@ impl BottomDock {
     pub(crate) fn cursor_position(&self) -> Option<(u16, u16)> {
         if let Some(flow) = &self.inline {
             flow.cursor_position()
-        } else if !self.approvals.is_empty() {
-            None
+        } else if let Some(approval) = self.approvals.front() {
+            approval.cursor_position()
         } else if let Some(question) = &self.question {
             question.cursor_position()
         } else {
@@ -217,8 +217,8 @@ impl BottomDock {
     pub(crate) fn handle_paste(&mut self, text: &str) {
         if let Some(flow) = self.inline.as_mut() {
             flow.insert_paste(text);
-        } else if !self.approvals.is_empty() {
-            // Approval selection has no text field.
+        } else if let Some(approval) = self.approvals.front_mut() {
+            approval.handle_paste(text);
         } else if let Some(question) = self.question.as_mut() {
             question.handle_paste(text);
         } else {
@@ -237,9 +237,9 @@ impl BottomDock {
         if let Some(approval) = self.approvals.front_mut() {
             return match approval.on_key(key) {
                 ApprovalOutcome::Handled => (KeyResult::Handled, BottomAction::None),
-                ApprovalOutcome::Decided { id, accepted } => {
+                ApprovalOutcome::Decided { id, decision } => {
                     self.approvals.pop_front();
-                    (KeyResult::Handled, BottomAction::Approval { id, accepted })
+                    (KeyResult::Handled, BottomAction::Approval { id, decision })
                 }
             };
         }
@@ -269,11 +269,11 @@ impl BottomDock {
             if rect_contains(approval.area(), event.column, event.row) {
                 return match approval.on_mouse(event) {
                     ApprovalOutcome::Handled => (MouseResult::Handled, BottomAction::None),
-                    ApprovalOutcome::Decided { id, accepted } => {
+                    ApprovalOutcome::Decided { id, decision } => {
                         self.approvals.pop_front();
                         (
                             MouseResult::Handled,
-                            BottomAction::Approval { id, accepted },
+                            BottomAction::Approval { id, decision },
                         )
                     }
                 };
@@ -377,6 +377,7 @@ mod tests {
             1,
             "bash",
             "Run cargo test".to_string(),
+            "`cargo test *`".to_string(),
             &theme,
         ));
         assert_eq!(dock.active_surface(), BottomSurface::Approval);

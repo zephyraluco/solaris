@@ -22,6 +22,9 @@ const MICROCOMPACT_MIN_CHARS: usize = 2_000;
 const MICROCOMPACT_HEAD_CHARS: usize = 400;
 /// Trailing characters preserved when microcompacting an older tool result.
 const MICROCOMPACT_TAIL_CHARS: usize = 200;
+/// Extra headroom required below the compaction threshold before microcompact
+/// skips full summarization, avoiding back-to-back prompt-cache invalidations.
+const MICROCOMPACT_HEADROOM_PERCENT: u32 = 15;
 
 #[derive(Default)]
 pub(super) struct SummaryOutcome {
@@ -134,7 +137,10 @@ pub(super) async fn compact_memory(
                 .map(|message| counter.count(message))
                 .fold(0usize, usize::saturating_add);
             let remaining_u32 = u32::try_from(remaining_tokens).unwrap_or(u32::MAX);
-            if !force && !config.should_compact(remaining_u32, fallback_window) {
+            let usable = fallback_window.saturating_sub(config.reserve_tokens);
+            let headroom = usable.saturating_mul(MICROCOMPACT_HEADROOM_PERCENT) / 100;
+            let effective = remaining_u32.saturating_add(headroom);
+            if !force && !config.should_compact(effective, fallback_window) {
                 outcome.text = Some("microcompact".into());
                 outcome.dropped = trimmed;
                 return outcome;

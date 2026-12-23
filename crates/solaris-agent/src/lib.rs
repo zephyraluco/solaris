@@ -15,6 +15,7 @@ pub use context::skills::{Skill, SkillRoot, SkillSource, SkillWarning, Skills};
 pub use execution::DEFAULT_MAX_PARALLEL;
 pub use policy::approver::{
     AlwaysApprove, Approval, ApprovalRequest, Approver, ChannelApprover, DenyAll, FnApprover,
+    SessionAllowRule, SessionApprover,
 };
 pub use runtime::agent::{Agent, AgentOptions};
 pub use runtime::connection::ConnectionConfig;

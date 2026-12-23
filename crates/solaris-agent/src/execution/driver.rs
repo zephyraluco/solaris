@@ -15,6 +15,7 @@ use rig_core::{
 use std::sync::Mutex;
 
 const TRUNCATED_CALL: &str = "model output was truncated; emit complete tool arguments again";
+const TRUNCATED_CONTINUATION: &str = "Your previous response was cut off at the output token limit. Continue directly from where you stopped without repeating what you already wrote.";
 const STEP_REPORT: &str = "The maximum number of steps for this run has been reached. Do not call tools. Return a concise report of completed work, findings, verification, remaining tasks and how to continue. State that this is a partial result if work remains.";
 const PHASE_BOUNDARY: &str = "solaris internal phase boundary";
 const LOOP_ABORT_BOUNDARY: &str = "solaris loop guard abort";
@@ -248,29 +249,53 @@ impl AgentHook for Policy {
                 let _ = self.tx.send(AgentEvent::ToolCall(business_call(call)));
             }
         }
-        if matches!(
-            event.finish_reason,
-            Some(rig_core::completion::FinishReason::Length)
-        ) {
-            let _ = self.tx.send(AgentEvent::OutputTruncated);
-        }
-        phase.reject_truncated = matches!(
+        let truncated = matches!(
             event.finish_reason,
             Some(rig_core::completion::FinishReason::Length)
         );
-        if !event
+        if truncated {
+            let _ = self.tx.send(AgentEvent::OutputTruncated);
+        } else {
+            self.runner
+                .guard
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .reset_truncation_continuations();
+        }
+        phase.reject_truncated = truncated;
+        drop(phase);
+        let has_tool_calls = event
             .content
             .iter()
-            .any(|part| matches!(part, AssistantContent::ToolCall(_)))
-            && !self.runner.cancel.is_cancelled()
-            && !self.tx.is_closed()
-        {
+            .any(|part| matches!(part, AssistantContent::ToolCall(_)));
+        if !has_tool_calls && !self.runner.cancel.is_cancelled() && !self.tx.is_closed() {
             let inputs = self.runner.steering.drain();
             if !inputs.is_empty() {
                 for text in &inputs {
                     let _ = self.tx.send(AgentEvent::Steered { text: text.clone() });
                 }
                 return ModelTurnAction::retry_with_feedback(inputs.join("\n\n"));
+            }
+            if truncated {
+                let at_step_limit = self.runner.steps.is_some_and(|limit| {
+                    self.runner
+                        .model_steps
+                        .load(std::sync::atomic::Ordering::Relaxed)
+                        >= limit.get()
+                });
+                if !at_step_limit
+                    && self
+                        .runner
+                        .guard
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .try_truncation_continuation()
+                {
+                    let _ = self.tx.send(AgentEvent::Status(
+                        "output truncated — continuing automatically".into(),
+                    ));
+                    return ModelTurnAction::retry_with_feedback(TRUNCATED_CONTINUATION);
+                }
             }
         }
         ModelTurnAction::continue_run()

@@ -14,10 +14,18 @@ impl App {
             DialogMessage::Cancelled => {}
             DialogMessage::Theme(name) => self.set_theme(&name),
             DialogMessage::Session(id) => self.switch_session(&id, false),
+            DialogMessage::Undo(id) => self.apply_undo(&id),
             DialogMessage::Confirm {
                 action: ConfirmAction::RunTool(id),
                 accepted,
-            } => self.resolve_approval(id, accepted),
+            } => self.resolve_approval(
+                id,
+                if accepted {
+                    crate::tui::containers::ApprovalDecision::ApproveOnce
+                } else {
+                    crate::tui::containers::ApprovalDecision::Deny
+                },
+            ),
             DialogMessage::Confirm {
                 action: ConfirmAction::ClearTranscript,
                 accepted: true,
@@ -37,17 +45,51 @@ impl App {
         self.overlay_queue.borrow_mut().push((component, options));
     }
 
-    pub(super) fn resolve_approval(&mut self, id: u64, accepted: bool) {
+    pub(super) fn resolve_approval(
+        &mut self,
+        id: u64,
+        decision: crate::tui::containers::ApprovalDecision,
+    ) {
+        use crate::tui::containers::ApprovalDecision;
         self.session_page.bottom.remove_approval(id);
         // The loop is still waiting on this answer, so it is sent even when
         // the prompt was dismissed: a denial is a real answer.
-        if let Some(reply) = self.pending_approvals.remove(&id) {
-            let answer = if accepted {
-                Approval::Approved
-            } else {
-                Approval::Denied
-            };
-            let _ = reply.send(answer);
+        let Some(pending) = self.pending_approvals.remove(&id) else {
+            return;
+        };
+        match decision {
+            ApprovalDecision::ApproveOnce => {
+                let _ = pending.reply.send(Approval::Approved);
+            }
+            ApprovalDecision::ApproveSession => {
+                let rule = solaris_agent::SessionAllowRule::for_call(&pending.call);
+                let label = rule.label();
+                if let Some(session_approver) = &self.session_approver {
+                    session_approver.allow(rule.clone());
+                }
+                let _ = pending.reply.send(Approval::Approved);
+                // Auto-approve any other queued calls covered by the new rule.
+                let matching_ids: Vec<u64> = self
+                    .pending_approvals
+                    .iter()
+                    .filter(|(_, queued)| rule.matches(&queued.call))
+                    .map(|(queued_id, _)| *queued_id)
+                    .collect();
+                for queued_id in matching_ids {
+                    self.session_page.bottom.remove_approval(queued_id);
+                    if let Some(queued) = self.pending_approvals.remove(&queued_id) {
+                        let _ = queued.reply.send(Approval::Approved);
+                    }
+                }
+                self.notifications
+                    .info(format!("allowed for session: {label}"));
+            }
+            ApprovalDecision::Deny => {
+                let _ = pending.reply.send(Approval::Denied);
+            }
+            ApprovalDecision::DenyWithFeedback(reason) => {
+                let _ = pending.reply.send(Approval::DeniedWithReason(reason));
+            }
         }
     }
 
@@ -57,16 +99,27 @@ impl App {
     /// including read-only calls covered by an explicit ask rule.
     pub(super) fn request_approval(&mut self, request: ApprovalRequest) {
         let ApprovalRequest { call, reply } = request;
+        if self
+            .session_approver
+            .as_ref()
+            .is_some_and(|session| session.matches(&call))
+        {
+            let _ = reply.send(Approval::Approved);
+            return;
+        }
 
         let id = self.next_approval_id;
         self.next_approval_id = self.next_approval_id.wrapping_add(1);
-        self.pending_approvals.insert(id, reply);
+        let scope_label = solaris_agent::SessionAllowRule::for_call(&call).label();
         let panel = crate::tui::containers::ApprovalPanel::new(
             id,
             &call.name,
             describe_call(&call),
+            scope_label,
             &self.theme,
         );
+        self.pending_approvals
+            .insert(id, PendingApproval { call, reply });
         self.session_page.bottom.push_approval(panel);
     }
 
@@ -271,5 +324,126 @@ impl App {
         );
     }
 
+    pub(super) fn changes_artifact_dir(&self) -> PathBuf {
+        self.sessions
+            .agent
+            .journal()
+            .map(|journal| journal.store().artifact_dir())
+            .unwrap_or_else(std::env::temp_dir)
+    }
+
+    /// `/undo [last|<change-id>]` restores a recorded file edit or opens a picker.
+    pub(super) fn open_undo(&mut self, args: &str) {
+        let arg = args.trim();
+        let artifact_dir = self.changes_artifact_dir();
+
+        if !arg.is_empty() && arg != "last" {
+            self.apply_undo(arg);
+            return;
+        }
+
+        let canonical_cwd = std::fs::canonicalize(&self.cwd).unwrap_or_else(|_| self.cwd.clone());
+        let changes = match solaris_tools::changes::list_recent(&artifact_dir) {
+            Ok(all) => all
+                .into_iter()
+                .filter(|change| change.path.starts_with(&canonical_cwd))
+                .collect::<Vec<_>>(),
+            Err(error) => {
+                self.notifications
+                    .error(format!("could not read recorded changes: {error}"));
+                return;
+            }
+        };
+
+        if changes.is_empty() {
+            self.notifications
+                .info("no recorded file changes in this workspace".to_string());
+            return;
+        }
+
+        if arg == "last" {
+            let latest_id = changes[0].id.clone();
+            self.apply_undo(&latest_id);
+            return;
+        }
+
+        let items: Vec<SelectItem> = changes
+            .iter()
+            .take(50)
+            .map(|change| {
+                let display = change
+                    .path
+                    .strip_prefix(&canonical_cwd)
+                    .map(|rel| rel.to_string_lossy().replace('\\', "/"))
+                    .unwrap_or_else(|_| change.path.display().to_string());
+                let summary = describe_change_patch(change);
+                SelectItem::new(&change.id, display)
+                    .description(format!("{summary} · {}", change.id))
+            })
+            .collect();
+
+        let dialog = SelectDialog::new(
+            "Undo File Change",
+            HINT_SELECT,
+            items,
+            &self.theme,
+            self.dialog_tx.clone(),
+            |id| DialogMessage::Undo(id.to_string()),
+        )
+        .label("Select a file change to restore (newest first):");
+
+        self.push_overlay(
+            Box::new(dialog),
+            OverlayOptions::centered()
+                .width(SizeValue::Percent(76))
+                .max_height(SizeValue::Percent(80)),
+        );
+    }
+
+    pub(super) fn apply_undo(&mut self, id: &str) {
+        let artifact_dir = self.changes_artifact_dir();
+        match solaris_tools::changes::undo(&artifact_dir, id) {
+            Ok(change) => {
+                let canonical_cwd =
+                    std::fs::canonicalize(&self.cwd).unwrap_or_else(|_| self.cwd.clone());
+                let display = change
+                    .path
+                    .strip_prefix(&canonical_cwd)
+                    .map(|rel| rel.to_string_lossy().replace('\\', "/"))
+                    .unwrap_or_else(|_| change.path.display().to_string());
+                let verb = if change.before_hash.is_some() {
+                    "restored"
+                } else {
+                    "removed created file"
+                };
+                self.notifications
+                    .info(format!("{verb} {display} ({})", change.id));
+            }
+            Err(error) => {
+                self.notifications
+                    .error(format!("undo failed for {id}: {error}"));
+            }
+        }
+    }
+
     // ----------------------------------------------------------------- connect
+}
+
+fn describe_change_patch(change: &solaris_tools::changes::FileChange) -> String {
+    if change.before_hash.is_none() {
+        return "new file".into();
+    }
+    let mut added = 0usize;
+    let mut removed = 0usize;
+    for line in change.patch.lines() {
+        if line.starts_with("+++") || line.starts_with("---") {
+            continue;
+        }
+        if line.starts_with('+') {
+            added += 1;
+        } else if line.starts_with('-') {
+            removed += 1;
+        }
+    }
+    format!("+{added}/-{removed}")
 }

@@ -13,6 +13,8 @@ pub(crate) const LOOP_ABORT_THRESHOLD: u32 = 5;
 pub(crate) const MAX_OVERFLOW_RETRIES: u32 = 2;
 /// Maximum consecutive compaction phases without a successful model phase.
 pub(crate) const MAX_CONSECUTIVE_COMPACTIONS: u32 = 3;
+/// Maximum automatic continuations when a text-only response hits `max_tokens`.
+pub(crate) const MAX_TRUNCATION_CONTINUATIONS: u32 = 3;
 
 /// Decision returned after recording one tool execution result.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -33,6 +35,7 @@ pub(crate) struct LoopGuard {
     aborted_reason: Option<String>,
     overflow_retries: u32,
     consecutive_compactions: u32,
+    truncation_continuations: u32,
 }
 
 impl LoopGuard {
@@ -41,12 +44,28 @@ impl LoopGuard {
         self.last_failure_key = None;
         self.consecutive_failures = 0;
         self.aborted_reason = None;
+        self.truncation_continuations = 0;
     }
 
     /// Record a successful non-compaction phase, clearing recovery counters.
     pub(crate) fn note_phase_progress(&mut self) {
         self.overflow_retries = 0;
         self.consecutive_compactions = 0;
+        self.truncation_continuations = 0;
+    }
+
+    /// Consume one automatic continuation after a `FinishReason::Length` cutoff.
+    pub(crate) fn try_truncation_continuation(&mut self) -> bool {
+        if self.truncation_continuations >= MAX_TRUNCATION_CONTINUATIONS {
+            return false;
+        }
+        self.truncation_continuations += 1;
+        true
+    }
+
+    /// Clear truncation continuation budget after a complete model response.
+    pub(crate) fn reset_truncation_continuations(&mut self) {
+        self.truncation_continuations = 0;
     }
 
     /// Whether the doom-loop breaker has tripped, returning the reason.
@@ -195,5 +214,12 @@ mod tests {
         guard.note_phase_progress();
         assert!(guard.try_overflow_retry());
         assert!(guard.try_compaction());
+
+        for _ in 0..MAX_TRUNCATION_CONTINUATIONS {
+            assert!(guard.try_truncation_continuation());
+        }
+        assert!(!guard.try_truncation_continuation());
+        guard.reset_truncation_continuations();
+        assert!(guard.try_truncation_continuation());
     }
 }

@@ -169,6 +169,33 @@ pub fn list(directory: &Path) -> io::Result<Vec<FileChange>> {
     Ok(changes)
 }
 
+/// List recorded mutations ordered newest-first by backup write time.
+pub fn list_recent(directory: &Path) -> io::Result<Vec<FileChange>> {
+    let entries = match std::fs::read_dir(directory.join("changes")) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error),
+    };
+    let mut changes = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        if entry.file_type()?.is_dir()
+            && let Some(id) = entry.file_name().to_str()
+            && let Ok(change) = load(directory, id)
+        {
+            let modified = entry
+                .path()
+                .join("change.json")
+                .metadata()
+                .and_then(|meta| meta.modified())
+                .ok();
+            changes.push((modified, change));
+        }
+    }
+    changes.sort_by(|(a_time, a), (b_time, b)| b_time.cmp(a_time).then_with(|| b.id.cmp(&a.id)));
+    Ok(changes.into_iter().map(|(_, change)| change).collect())
+}
+
 /// Restore only when the current file still matches the recorded after-image.
 /// This does not undo arbitrary effects from shell commands.
 pub fn undo(directory: &Path, id: &str) -> io::Result<FileChange> {

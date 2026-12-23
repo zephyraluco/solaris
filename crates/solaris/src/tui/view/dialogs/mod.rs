@@ -37,6 +37,8 @@ pub enum DialogMessage {
     Theme(String),
     /// A saved session was chosen.
     Session(String),
+    /// A recorded file change was chosen for `/undo`.
+    Undo(String),
     /// A confirmation was answered.
     Confirm {
         action: ConfirmAction,

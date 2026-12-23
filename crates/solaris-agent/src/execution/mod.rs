@@ -511,13 +511,30 @@ impl Runner {
             _ = wait_for_cancel(&self.cancel) => return ToolResult::error(call, "the turn was cancelled while waiting for approval").into(),
             approval = self.approver.approve(call) => approval,
         };
-        if approval == Approval::Denied {
-            return ToolResult::error(
-                call,
-                "the call was declined, so it did not run — ask instead of acting, or try \
-                 something else",
-            )
-            .into();
+        match approval {
+            Approval::Approved => {}
+            Approval::Denied => {
+                return ToolResult::error(
+                    call,
+                    "the call was declined, so it did not run — ask instead of acting, or try \
+                     something else",
+                )
+                .into();
+            }
+            Approval::DeniedWithReason(reason) => {
+                let trimmed = reason.trim();
+                let message = if trimmed.is_empty() {
+                    "the call was declined, so it did not run — ask instead of acting, or try \
+                     something else"
+                        .to_owned()
+                } else {
+                    format!(
+                        "the call was declined by the user with feedback: {trimmed} — follow this \
+                         guidance before acting again"
+                    )
+                };
+                return ToolResult::error(call, message).into();
+            }
         }
 
         // Waiting for that answer is exactly when a cancel is likely to arrive.
@@ -2785,6 +2802,56 @@ mod tests {
             parallel_peak.load(Ordering::SeqCst) >= 2,
             "parallel tools in a mixed round should still overlap under RwLock"
         );
+    }
+
+    #[tokio::test]
+    async fn truncated_text_response_continues_automatically_up_to_limit() {
+        let inner = Scripted::new(vec![
+            round(vec![
+                AgentEvent::TextDelta("part 1 ".into()),
+                AgentEvent::OutputTruncated,
+            ]),
+            round(vec![AgentEvent::TextDelta("part 2".into())]),
+        ]);
+        let events = Turn::of(inner.clone(), Arc::new(Recording::default()))
+            .run("write a long answer")
+            .await;
+
+        assert_eq!(inner.requests().len(), 2, "should request one continuation");
+        assert_eq!(text(&events), "part 1 part 2");
+        assert!(events.iter().any(|ev| matches!(ev, AgentEvent::OutputTruncated)));
+        assert!(matches!(events.last(), Some(AgentEvent::TurnComplete { .. })));
+    }
+
+    #[tokio::test]
+    async fn denied_with_reason_forwards_user_feedback_to_model() {
+        use crate::policy::approver::FnApprover;
+
+        let inner = Scripted::new(vec![
+            round(vec![AgentEvent::ToolCall(call("c1", "record"))]),
+            round(vec![AgentEvent::TextDelta("switched strategy".into())]),
+        ]);
+        let options = AgentOptions {
+            approver: Arc::new(FnApprover::new(|_: &ToolCall| {
+                Approval::DeniedWithReason("use grep instead of shell".into())
+            })),
+            ..AgentOptions::default()
+        };
+        let events = Turn::of(inner.clone(), Arc::new(Recording::default()))
+            .options(options)
+            .run("search codebase")
+            .await;
+
+        let feedback_sent = events.iter().any(|ev| {
+            matches!(
+                ev,
+                AgentEvent::ToolResult { result, .. }
+                    if result.is_error
+                        && result.output.contains("use grep instead of shell")
+            )
+        });
+        assert!(feedback_sent, "expected decline feedback in tool result: {events:?}");
+        assert_eq!(text(&events), "switched strategy");
     }
 }
 
