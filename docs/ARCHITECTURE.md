@@ -29,12 +29,12 @@ graph TD
 
 | Crate | 职责 | 主要入口 |
 | --- | --- | --- |
-| `solaris` | CLI、TUI、ACP 会话工厂、桌面宿主线程与共享会话组装 | `main.rs`、`application/`、`desktop/`、`cli/`、`tui/` |
-| `solaris-acp` | ACP v1 协议、会话管理、事件转发、审批与提问 | `server.rs`、`session.rs`、`input.rs`、`questions.rs` |
+| `solaris` | CLI、Headless、TUI、ACP 会话工厂、MCP 会话托管、桌面宿主线程与共享会话组装 | `main.rs`、`application/`、`desktop/`、`cli/`、`session_mcp.rs`、`tui/` |
+| `solaris-acp` | ACP v1 协议、会话管理、工作区隔离恢复、事件转发、审批与提问 | `lib.rs`、`server.rs`、`session.rs`、`input.rs`、`questions.rs` |
 | `solaris-provider` | 连接预设、用户端点、官方模型事实解析、凭据存储与刷新、远程模型列表 | `config.rs`、`selection.rs`、`credentials/`、`discovery.rs` |
 | `solaris-backend` | Rig 原生模型连接、协议选择、HTTP 策略与连接池复用、有限重试、请求用量转换 | `lib.rs`、`connection.rs`、`client.rs`、`request.rs`、`http.rs` |
-| `solaris-agent` | 会话入口、SDK 执行器集成、审批、任务调度、队列、压缩、子代理、持久化 | `runtime/`、`execution/`、`policy/`、`context/`、`tasks.rs`、`storage/` |
-| `solaris-tools` | 工具注册与选择、跨平台 Shell 执行环境、文件操作、搜索、输出截断与变更记录 | `lib.rs`、`environment.rs`、`runner.rs`、`tools/` |
+| `solaris-agent` | 会话入口、SDK 执行器集成、统一策略与生命周期钩子、护栏恢复、任务调度、压缩、子代理、持久化 | `runtime/`、`execution/`、`policy/`、`context/`、`tasks.rs`、`storage/` |
+| `solaris-tools` | 工具注册与选择、读状态防护、跨平台 Shell 执行环境、文件操作、搜索、输出截断与变更撤销 | `lib.rs`、`environment.rs`、`file_state.rs`、`runner.rs`、`changes.rs`、`tools/` |
 | `solaris-mcp` | MCP 并发连接、工具发现、资源与提示词操作、工具适配 | `lib.rs`、`config.rs`、`transport.rs`、`adapter.rs` |
 | `solaris-tui` | 增量文本选择文档、组件、布局、输入、浮层、主题、终端生命周期 | `lib.rs`、`document.rs`、`selection.rs`、`components/` |
 | `solaris-types` | 工具声明/调用/结果、能力状态、附件、截断与交互提问等共享数据 | `lib.rs`、`tool.rs`、`question.rs` |
@@ -44,9 +44,9 @@ graph TD
 ### 应用 crate 的入口
 
 - `application/` 加载配置和资源，按工作目录查找历史，应用 provider 与模型覆盖项，并组装会话。CLI、TUI 和 ACP 共用会话日志的打开规则。
-- `cli/` 分派配置查询、历史操作和会话运行。Headless 适配负责单轮输入、逐行 JSON 和退出状态。
+- `cli/` 分派配置查询、历史操作和会话运行。Headless 适配负责单轮输入、逐行 JSON 和退出状态；`session_mcp.rs` 统一托管 CLI 与 ACP 的 MCP 生命周期并在退出时主动关闭连接。
 - `tui/` 持有编辑器、弹窗、视口和会话投影。切换会话时先准备目标和历史，再绑定显示与事件订阅。
-- `cli/acp.rs` 实现 `solaris_acp::SessionFactory`，按工作目录创建或恢复会话、加载资源并连接 MCP。`solaris-acp` 负责协议请求、事件转发和审批，持有每个会话的 MCP 资源直至会话释放。
+- `cli/acp.rs` 实现 `solaris_acp::SessionFactory`，按规范化工作目录创建或恢复会话（严格隔离跨工作区恢复）、加载资源并连接 MCP。`solaris-acp` 负责协议请求、事件转发、审批和交互提问，通过 `PreparedSession.guard` 持有每个会话的 MCP 资源直至会话释放。
 
 ## 2. Rig 与 Solaris 的责任边界
 
@@ -114,16 +114,18 @@ sequenceDiagram
 
 - **steering**：在请求边界插入纠正信息，不打断已经执行的工具。
 - **follow-up**：当前任务之后开始后续任务。
-- **工具执行**：在每轮执行器中通过 `HashMap` 索引工具并按工具名惰性缓存预编译的 `jsonschema::Validator`，避免每次工具调用重复编译 Schema；随后应用模式、权限及审批，拒绝或执行错误作为工具反馈交给 SDK。
-- **输出截断**：残缺工具调用被拒绝，模型获得重新提交完整参数的反馈；不会执行半个调用。
-- **取消**：`Cancel` 基于 `AtomicBool` 与 `tokio::sync::Notify` 提供事件驱动的 `Cancel::cancelled()`（并支持父子令牌链传播），工具调度、Shell 子进程、MCP 请求、SDK 执行器与子代理收集循环均直接等待取消事件而无轮询定时器；取消不回滚已经发生的文件或外部副作用。
+- **模式与统一权限策略**：运行模式支持 `Default`（兼容旧配置别名 `build`）、`Plan`、`Auto`、`Ask` 四种模式，统一映射到 `PolicyProfile`（`AutoApprove`、`ConfirmMutations`、`ConfirmAll`、`ReadOnly`）与显式 `PermissionRule`（`Allow` / `Ask` / `Deny`，最后命中规则生效）；`SessionApprover` 支持在当前会话内记录用户放行规则（`SessionAllowRule`）。
+- **工具执行与按需发现**：在每轮执行器中通过 `HashMap` 索引工具并按工具名惰性缓存预编译的 `jsonschema::Validator`，避免每次工具调用重复编译 Schema；随后应用模式、权限及审批，拒绝或执行错误作为工具反馈交给 SDK。对于大型外部 MCP 工具目录，可通过只读 `tool_search`（`execution/tool_search.rs`）按需搜索并在下一轮动态声明，避免全量工具规格挤占上下文。
+- **生命周期钩子（`policy/hooks.rs`）**：从 `<config_dir>/hooks.json` 与 `<cwd>/.solaris/hooks.json` 加载声明式 `PreToolUse`、`PostToolUse`、`Stop` 命令钩子；钩子在会话工作目录运行并通过 `stdin` 接收 JSON 载荷（不插值到命令行），退出码 `0` 放行、`2` 拦截并将原因反馈给模型，其他非零退出或超时发出非阻塞告警。
+- **输出截断与执行护栏**：残缺工具调用被拒绝，模型获得重新提交完整参数的反馈；文本回复达到输出 token 上限时自动触发续写恢复。执行器内置重复循环检测（`StopReason::LoopDetected`）与可选的每轮美元预算上限（`max_budget_usd` / `StopReason::BudgetExceeded`，父子会话共享预算）。
+- **取消**：`Cancel` 基于 `AtomicBool` 与 `tokio::sync::Notify` 提供事件驱动的 `Cancel::cancelled()`（并支持父子令牌链传播），工具调度、Shell 子进程、MCP 请求、SDK 执行器与子代理收集循环均直接等待取消事件而无轮询定时器，并在丢弃执行器 Future 前留出 500 ms 优雅清理窗口让活跃子进程树完成回收；取消不回滚已经发生的文件或外部副作用。
 - **步数**：默认不限制请求次数或执行时长；可设置 `steps`，最后一步撤下全部工具并请求总结。父子独立计数；新用户输入开始新的执行阶段。委托深度单独控制，默认一层。
 
 `SessionRuntime` 的单一处理任务串行接收发送、取消、插话、排队、清空、压缩、资源替换和连接切换等命令。`submit()` 同步入队并返回接受回执，`execute()` 等待接受结果；调用方消费带元数据的事件流，或通过 `subscribe()` 订阅，通过 `snapshot()` 查询状态。运行时不再 Deref 为 Agent，也没有启动前的 `configure()` 命令分支。初始资源通过构造阶段注入；运行时命令统一入队，并在状态更新后回复接受回执。
 
 应用使用 `dispatch()` 提交由 Runtime 持有生命周期的操作，回执返回接受时刻的快照和执行标识；订阅者退出不会隐式取消这些操作。`submit()/execute()` 保留按调用消费的便利事件流，丢弃它会取消对应执行，供 CLI 等调用方使用。TUI 不再创建消费并丢弃正常事件的任务；取消通过命令表达。资源和连接替换在繁忙期间排队，在空闲边界应用后才回复接受回执；界面在资源发布获确认后才更新技能和提示。关闭 Runtime 会拒绝新请求、唤醒订阅者并停止后续自动唤醒。
 
-事件包含会话 ID、任务 ID 和会话级递增序号，序号在持久会话恢复后继续增长。快照包含模型、厂商、标签、能力、最近请求模式、两种模式的上下文、活动子任务和费用。界面每次更新读取同一份快照，运行时不再提供另一套逐字段状态 getter。应用侧 TUI、CLI 和 ACP 共用命令入口，模型发现直接使用 provider 服务。
+事件包含会话 ID、任务 ID 和会话级递增序号，序号在持久会话恢复后继续增长。快照包含模型、厂商、标签、能力、最近请求模式、四种模式（`Default`/`Plan`/`Auto`/`Ask`）的上下文估算、活动子任务和费用，并通过共享引用避免高频读取时的无谓克隆。界面每次更新读取同一份快照，运行时不再提供另一套逐字段状态 getter。应用侧 TUI、CLI 和 ACP 共用命令入口，模型发现直接使用 provider 服务。
 
 会话租约由实际执行任务持有，便利接口的输出流被丢弃时只触发取消，不提前释放租约。终态交付会等待执行器退场，避免旧任务晚写 memory 与新任务冲突。journal 写入失败会停止流并报告错误。
 
@@ -132,9 +134,9 @@ agent 内部职责按目录组织：
 | 目录 | 职责 |
 | --- | --- |
 | `runtime/` | 会话构造、命令处理、事件、队列和状态投影 |
-| `execution/` | Rig hook/handler、固定请求快照、压缩协调（`compaction.rs`）、工具桥接和执行连接 |
-| `policy/` | 权限、审批、权限规则与执行设置 |
-| `context/` | 提示词资源、技能、请求估算和压缩策略 |
+| `execution/` | Rig hook/handler、固定请求快照、循环与预算护栏、截断续写、压缩协调（`compaction.rs`）、按需工具发现（`tool_search.rs`）、工具桥接和执行连接 |
+| `policy/` | 权限、审批、会话放行记忆（`SessionApprover`）、权限规则、声明式生命周期钩子（`hooks.rs`）与执行设置 |
+| `context/` | 提示词资源、技能、请求估算、只读上下文窗口剖析（`inspect.rs`）和压缩策略 |
 | `tasks.rs` | 前后台子代理、并发、取消和结果交付 |
 | `storage/` | native memory、journal、计费账本、执行记录和提交检查点 |
 
@@ -166,7 +168,7 @@ SQLite journal 保存产品事件、工具意图、模型选择、请求用量�
 
 `context/projection.rs` 使用官方 `rig_memory::Anchor` 与 `HeuristicTokenCounter` 计算当前请求占用。它引用 SDK 活动历史的共享原生消息，只计算投影，不另写一份模型历史。
 
-可复用的请求锚点基于 `Projection::sync` 的前缀一致性保证，使用实测用量加其后新增内容的估算；模型、提示词、工具集合或历史非追加变化会使旧锚点失效。工具变化重算当前工作视图，UI 和预算读取同一计算结果。每次调用固定 `RequestSnapshot`，模型连接、请求头及工具声明一致；SDK 注册、请求工具集和参数校验使用准备好的工具规格，结算使用该请求保留的计量头。恢复后的会话重新估算，不用累计账单代替单次请求上下文。
+可复用的请求锚点基于 `Projection::sync` 的前缀一致性保证，使用实测用量加其后新增内容的估算，并通过复用缓存与延迟 token 计数减少重复开销；模型、提示词、工具集合或历史非追加变化会使旧锚点失效。工具变化重算当前工作视图，UI 和预算读取同一计算结果。`context/inspect.rs` 提供当前上下文窗口的只读分类剖析（系统提示词、指令文件、技能清单、工具声明与对话消息的逐项估算及内容快照）。每次调用固定 `RequestSnapshot`，模型连接、请求头及工具声明一致；SDK 注册、请求工具集和参数校验使用准备好的工具规格，结算使用该请求保留的计量头。恢复后的会话重新估算，不用累计账单代替单次请求上下文。
 
 规则和技能加载时准备模型可见路径。资源与工具估算输入在内存中缓存，查询上下文不读文件、不启动 Bash、不重建提示词。应用重载资源在后台串行准备，空闲边界发布。
 
@@ -201,12 +203,12 @@ Jobs 控制运行和取消。并发槽位只覆盖实际模型请求及普通工
 - **Linux/macOS**：`bash` 工具使用系统 `bash -c`，采用原生 POSIX 路径与系统 `PATH`。
 - **Windows**：默认使用 `powershell` 工具，按顺序尝试 `pwsh`（PowerShell 7）→ `powershell`（Windows PowerShell）→ `cmd /C`，使用 `-NoLogo -NoProfile -NonInteractive -Command` 并统一 UTF-8 输出编码；也可通过 `--tools +bash,-powershell` 切换到宿主机 Git Bash（自动探测 `%ProgramFiles%\Git\bin\bash.exe`、`%ProgramFiles(x86)%\Git\bin\bash.exe` 及 `PATH`）或 `--tools +cmd,-powershell` 显式使用 `cmd.exe`。平台探测与命令准备逻辑封装在 `tools/shell/platform.rs`，支持通过 `settings.json` 中的 `shell_path`（或环境变量 `SOLARIS_SHELL_PATH`）与 `shell_command_prefix` 自定义壳路径与命令前缀。
 - **进程**：每次调用建立子进程并捕获 stdout/stderr，不依赖持久交互式终端；取消与超时通过事件驱动通知按平台清理进程树（Unix 进程组，Windows `taskkill /T /F`）；Shell 输出清洗对常见干净 UTF-8/ASCII 路径采用零分配借用快速路径。
-- **文件变更**：先校验并发修改与路径规范化，再在同一目录写临时文件并落盘后原子替换，保留哈希及 diff 供审阅和撤销。原子替换不代表业务级回滚。
+- **文件变更与读状态防护**：通过 `ReadFileState`（`file_state.rs`）记录已读文件状态，在 `write`/`edit` 前校验读前置条件与外部并发修改，并经 `FileMutationQueue` 串行化写入；落盘时在同一目录写临时文件后原子替换，保留哈希及 diff 供审阅和 TUI `/undo` 撤销。原子替换与变更撤销不代表跨工具的业务级事务回滚。
 - **搜索与输出**：`grep`、`find` 分别调用 `rg`、`fd`；输出按工具策略截断，并通过附件路径保留需要的完整输出。
 
 ## 9. MCP 与展示
 
-`solaris-mcp` 按职责拆分为 `config.rs`（配置与状态）、`transport.rs`（Stdio / Streamable HTTP 建连与共享 `OnceLock<reqwest::Client>`）、`adapter.rs`（工具及协议适配器，结果大小上限通过短路计数 `io::Write` 零分配校验，取消等待走事件驱动 `Cancel::cancelled()`）和 `lib.rs`（`McpManager`）。`McpManager::connect()` 通过 `futures::future::join_all` 并发建立所有配置服务器连接并发现工具（结果按配置名称有序汇总）；应用取得适配器并注册到工具表。资源、资源模板和提示词操作同样映射成工具，经过统一权限、审批和执行策略路径。工具适配器持有连接引用，连接随最后一个持有者释放。单个服务器失败以诊断报告，不替代本地工具执行。
+`solaris-mcp` 按职责拆分为 `config.rs`（配置与状态）、`transport.rs`（Stdio / Streamable HTTP 建连与共享 `OnceLock<reqwest::Client>`）、`adapter.rs`（工具及协议适配器，结果大小上限通过短路计数 `io::Write` 零分配校验，取消等待走事件驱动 `Cancel::cancelled()`）和 `lib.rs`（`McpManager`）。`McpManager::connect()` 通过 `futures::future::join_all` 并发建立所有配置服务器连接并发现工具（结果按配置名称有序汇总）；应用层经 `session_mcp.rs` 托管连接生命周期、取得适配器并显式注册到工具表，自动跳过与已有工具或跨服务器重名的歧义注册。资源、资源模板和提示词操作同样映射成工具，经过统一权限、审批和执行策略路径。工具适配器持有连接引用，连接随最后一个持有者释放。单个服务器失败以诊断报告，不替代本地工具执行。
 
 应用层负责命令、对话状态、转录、终端输入与认证交互；`solaris-tui` 提供可复用组件框架。Markdown 使用官方 `tui-markdown` 依赖，并在展示层适配所需样式。流式思考、文本和工具事件由 agent hook 产生，应用维护展示投影，展示数据不作为 SDK 工作历史。
 
@@ -229,7 +231,7 @@ Jobs 控制运行和取消。并发槽位只覆盖实际模型请求及普通工
 
 ## 10. 用户提问工具
 
-交互式 TUI 和 ACP 在应用组装时通过 `AgentOptions.questions` 启用 `question` 工具。普通 `--print` 不提供回答通道，因此不向模型声明该工具；子代理也不继承提问通道。工具在 Build 和 Plan 中可用，仍遵守工具选择和显式权限规则。
+交互式 TUI 和 ACP 在应用组装时通过 `AgentOptions.questions` 启用 `question` 工具。普通 `--print` 不提供回答通道，因此不向模型声明该工具；子代理也不继承提问通道。工具在 `Default`、`Plan`、`Auto`、`Ask` 模式下均可用，仍遵守工具选择和显式权限规则。
 
 `solaris-types::Question` 定义问题、稳定的问题/选项 ID、说明、单选/多选和自定义答案权限。`solaris-agent::Questions` 保存会话内的待回答请求及一次性唤醒通道；工具执行只等待 Future，不阻塞 UI，不在等待期间请求模型或占用工具进程执行槽。调用结果仍通过 Rig 的原工具调用返回，不新增用户消息或模型循环。
 
