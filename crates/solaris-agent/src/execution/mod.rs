@@ -2723,9 +2723,7 @@ mod tests {
             .collect();
         assert_eq!(tool_results.len(), 5);
         assert!(
-            tool_results[2]
-                .output
-                .contains("Stop repeating this call"),
+            tool_results[2].output.contains("Stop repeating this call"),
             "3rd consecutive failure should inject corrective guidance: {}",
             tool_results[2].output
         );
@@ -2827,7 +2825,10 @@ mod tests {
             )
         });
         assert!(skipped, "expected c2 skipped result: {events:?}");
-        assert!(matches!(events.last(), Some(AgentEvent::TurnComplete { .. })));
+        assert!(matches!(
+            events.last(),
+            Some(AgentEvent::TurnComplete { .. })
+        ));
     }
 
     #[tokio::test]
@@ -2912,7 +2913,10 @@ mod tests {
         turn.tools.push(seq_tool);
         let events = turn.run("mixed concurrency").await;
 
-        assert!(matches!(events.last(), Some(AgentEvent::TurnComplete { .. })));
+        assert!(matches!(
+            events.last(),
+            Some(AgentEvent::TurnComplete { .. })
+        ));
         assert_eq!(
             sequential_saw_overlap.load(Ordering::SeqCst),
             0,
@@ -2939,8 +2943,15 @@ mod tests {
 
         assert_eq!(inner.requests().len(), 2, "should request one continuation");
         assert_eq!(text(&events), "part 1 part 2");
-        assert!(events.iter().any(|ev| matches!(ev, AgentEvent::OutputTruncated)));
-        assert!(matches!(events.last(), Some(AgentEvent::TurnComplete { .. })));
+        assert!(
+            events
+                .iter()
+                .any(|ev| matches!(ev, AgentEvent::OutputTruncated))
+        );
+        assert!(matches!(
+            events.last(),
+            Some(AgentEvent::TurnComplete { .. })
+        ));
     }
 
     #[tokio::test]
@@ -2970,7 +2981,10 @@ mod tests {
                         && result.output.contains("use grep instead of shell")
             )
         });
-        assert!(feedback_sent, "expected decline feedback in tool result: {events:?}");
+        assert!(
+            feedback_sent,
+            "expected decline feedback in tool result: {events:?}"
+        );
         assert_eq!(text(&events), "switched strategy");
     }
 
@@ -3021,7 +3035,11 @@ mod tests {
             *outcome.lock().unwrap(),
             Some(crate::StopReason::BudgetExceeded)
         );
-        assert_eq!(inner.requests().len(), 1, "must not start round 2 after budget is hit");
+        assert_eq!(
+            inner.requests().len(),
+            1,
+            "must not start round 2 after budget is hit"
+        );
         assert!(matches!(
             events.last(),
             Some(AgentEvent::Error(msg)) if msg.contains("budget limit")
@@ -3079,7 +3097,11 @@ mod tests {
             results[0]
         );
         assert!(!results[1].is_error, "read must succeed: {:?}", results[1]);
-        assert!(!results[2].is_error, "edit after read must succeed: {:?}", results[2]);
+        assert!(
+            !results[2].is_error,
+            "edit after read must succeed: {:?}",
+            results[2]
+        );
         assert_eq!(std::fs::read_to_string(&file).expect("read"), "beta\n");
     }
 
@@ -3164,7 +3186,11 @@ mod tests {
         turn.tools.push(Arc::new(DummyBlocked));
         let events = turn.run("exercise hooks").await;
 
-        assert_eq!(inner.requests().len(), 3, "stop hook should trigger 1 extra round");
+        assert_eq!(
+            inner.requests().len(),
+            3,
+            "stop hook should trigger 1 extra round"
+        );
         let c1 = events.iter().find_map(|ev| match ev {
             AgentEvent::ToolResult { result, .. } if result.id == "c1" => Some(result),
             _ => None,
@@ -3181,7 +3207,10 @@ mod tests {
             c2.is_some_and(|r| !r.is_error && r.output.contains("lint passed")),
             "PostToolUse hook should append feedback to c2: {c2:?}"
         );
-        assert!(matches!(events.last(), Some(AgentEvent::TurnComplete { .. })));
+        assert!(matches!(
+            events.last(),
+            Some(AgentEvent::TurnComplete { .. })
+        ));
     }
 }
 

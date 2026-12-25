@@ -318,28 +318,26 @@ impl SessionRuntime {
         self.core.closed.send_replace(true);
         self.cancel_handle().cancel();
     }
-    pub fn activate(&self) -> Result<(), String> {
+    fn sender(&self) -> Result<tokio::sync::mpsc::UnboundedSender<Request>, String> {
         if *self.core.closed.borrow() {
             return Err("session runtime stopped".into());
         }
         let mut sender = self.core.sender.lock().unwrap_or_else(|p| p.into_inner());
-        if sender.is_none() {
-            let runtime = tokio::runtime::Handle::try_current()
-                .map_err(|_| "session commands require an async runtime")?;
-            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-            *sender = Some(tx);
-            runtime.spawn(serve(Arc::downgrade(&self.core), rx));
+        if let Some(tx) = sender.as_ref() {
+            return Ok(tx.clone());
         }
-        Ok(())
+        let runtime = tokio::runtime::Handle::try_current()
+            .map_err(|_| "session commands require an async runtime")?;
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        *sender = Some(tx.clone());
+        runtime.spawn(serve(Arc::downgrade(&self.core), rx));
+        Ok(tx)
+    }
+    pub fn activate(&self) -> Result<(), String> {
+        self.sender().map(|_| ())
     }
     fn send(&self, request: Request) -> Result<(), String> {
-        self.activate()?;
-        self.core
-            .sender
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .as_ref()
-            .unwrap()
+        self.sender()?
             .send(request)
             .map_err(|_| "session runtime stopped".into())
     }

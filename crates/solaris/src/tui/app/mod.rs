@@ -1840,7 +1840,10 @@ mod tests {
         // Pressing `a` approves `edit` for the session and auto-approves the second queued `edit`.
         app.handle_key(key(KeyCode::Char('a')));
         assert_eq!(a1.await.expect("first edit"), Approval::Approved);
-        assert_eq!(a2.await.expect("second edit auto-approved"), Approval::Approved);
+        assert_eq!(
+            a2.await.expect("second edit auto-approved"),
+            Approval::Approved
+        );
         assert_eq!(app.pending_approvals.len(), 1);
 
         // Next call to `edit` through the session approver approves without prompting.
@@ -1880,7 +1883,10 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&file).expect("read"), "after\n");
 
         app.submit("/undo last".into());
-        assert_eq!(std::fs::read_to_string(&file).expect("read restored"), "before\n");
+        assert_eq!(
+            std::fs::read_to_string(&file).expect("read restored"),
+            "before\n"
+        );
     }
 
     #[test]

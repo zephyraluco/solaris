@@ -40,20 +40,20 @@ pub fn session_backend_factory(
         std::sync::Mutex::new(None);
     move |auth, model| {
         let mut current = cache.lock().unwrap_or_else(|p| p.into_inner());
-        if current
-            .as_ref()
-            .is_none_or(|(snapshot, _)| !snapshot.same_credentials_and_provider(auth))
-        {
-            *current = Some((
-                auth.clone(),
-                Arc::new(Credentials::for_backend(
+        let factory = match current.as_ref() {
+            Some((snapshot, factory)) if snapshot.same_credentials_and_provider(auth) => {
+                Arc::clone(factory)
+            }
+            _ => {
+                let factory = Arc::new(Credentials::for_backend(
                     auth.clone(),
                     auth_path.clone(),
                     options.clone(),
-                )),
-            ));
-        }
-        let factory = current.as_ref().unwrap().1.clone();
+                ));
+                *current = Some((auth.clone(), Arc::clone(&factory)));
+                factory
+            }
+        };
         drop(current);
         factory.choice(model)
     }

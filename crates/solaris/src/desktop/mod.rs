@@ -31,7 +31,7 @@ pub(crate) struct Worker {
 }
 impl Worker {
     pub fn submit(&mut self, task: impl FnOnce() -> Completion + Send + 'static) {
-        if self.worker.is_none() {
+        let (sender, _) = self.worker.get_or_insert_with(|| {
             let (tx, rx) = mpsc::channel::<Task>();
             let (done, results) = mpsc::channel();
             let stopping = self.stopping.clone();
@@ -43,10 +43,10 @@ impl Worker {
                     let _ = done.send(task());
                 }
             });
-            self.worker = Some((tx, handle));
             self.results = Some(results);
-        }
-        if self.worker.as_ref().unwrap().0.send(Box::new(task)).is_ok() {
+            (tx, handle)
+        });
+        if sender.send(Box::new(task)).is_ok() {
             self.pending += 1;
         }
     }
