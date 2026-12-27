@@ -11,6 +11,8 @@ use super::connection::replace_connection;
 use super::history::{ConnectionOverrides, find_session};
 use super::session::{SessionTarget, open_journal};
 
+pub type ApproverFactory = Box<dyn FnOnce(&str) -> Arc<dyn solaris_agent::Approver> + Send>;
+
 pub struct OpenSession {
     pub current: Arc<SessionJournal>,
     pub id: String,
@@ -23,7 +25,8 @@ pub struct OpenSession {
     pub registry: Arc<solaris_tools::ToolRegistry>,
     pub tools: solaris_tools::ToolSelection,
     pub resources: solaris_agent::ResourceSnapshot,
-    pub approver: Arc<dyn solaris_agent::Approver>,
+    /// Fork IDs are only known after the destination journal is opened.
+    pub approver: ApproverFactory,
     pub execution: solaris_agent::ExecutionSettings,
 }
 impl OpenSession {
@@ -84,7 +87,7 @@ impl OpenSession {
                 &tools,
                 &resources,
                 &cwd,
-                approver,
+                approver(journal.id()),
                 &execution,
                 &factory,
                 &auth,

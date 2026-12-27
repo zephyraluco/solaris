@@ -64,8 +64,8 @@ impl App {
             ApprovalDecision::ApproveSession => {
                 let rule = solaris_agent::SessionAllowRule::for_call(&pending.call);
                 let label = rule.label();
-                if let Some(session_approver) = &self.session_approver {
-                    session_approver.allow(rule.clone());
+                if let Some(inbox) = &self.inbox {
+                    inbox.approver.allow(rule.clone());
                 }
                 let _ = pending.reply.send(Approval::Approved);
                 // Auto-approve any other queued calls covered by the new rule.
@@ -100,9 +100,9 @@ impl App {
     pub(super) fn request_approval(&mut self, request: ApprovalRequest) {
         let ApprovalRequest { call, reply } = request;
         if self
-            .session_approver
+            .inbox
             .as_ref()
-            .is_some_and(|session| session.matches(&call))
+            .is_some_and(|inbox| inbox.approver.matches(&call))
         {
             let _ = reply.send(Approval::Approved);
             return;

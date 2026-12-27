@@ -109,6 +109,7 @@ impl App {
             self.notifications.info("this session is already open");
             return;
         }
+        let approvals = self.approval_sessions.clone();
         self.sessions.navigation.open_with_overrides(
             crate::application::navigation::OpenSession {
                 current,
@@ -127,7 +128,10 @@ impl App {
                     hooks: self.resources.hooks.clone(),
                     warnings: Vec::new(),
                 },
-                approver: self.approver.clone(),
+                approver: Box::new(move |id| match approvals {
+                    Some(sessions) => sessions.inbox(id).approver.clone(),
+                    None => Arc::new(AlwaysApprove),
+                }),
                 execution: self.execution.clone(),
             },
             self.connection_overrides,
@@ -167,6 +171,13 @@ impl App {
                 }
                 self.connection.provider_config = choice.configuration;
                 self.connection.model_source = choice.models;
+                for (id, _) in self.pending_approvals.drain() {
+                    self.session_page.bottom.remove_approval(id);
+                }
+                self.inbox = self
+                    .approval_sessions
+                    .as_ref()
+                    .map(|sessions| sessions.inbox(&session.snapshot().session_id));
                 self.sessions.bind(session.clone(), sequence);
                 self.config = config;
                 self.connection.auth = auth;

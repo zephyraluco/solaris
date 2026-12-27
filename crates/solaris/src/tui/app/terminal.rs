@@ -303,7 +303,8 @@ impl Component for App {
         // Calls the loop is waiting on: answer each one, asking the user where a
         // prompt is warranted.
         let mut requests = Vec::new();
-        if let Some(rx) = self.approval_rx.as_mut() {
+        if let Some(inbox) = &self.inbox {
+            let mut rx = inbox.requests.lock().unwrap_or_else(|e| e.into_inner());
             while let Ok(request) = rx.try_recv() {
                 requests.push(request);
             }
