@@ -279,44 +279,34 @@ async fn execute_one(
         .take()
         .map(|pipe| tokio::spawn(read_capped(pipe, MAX_HOOK_OUTPUT_BYTES * 2)));
 
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(payload_bytes).await;
-        let _ = stdin.shutdown().await;
-    }
-
     let timeout = rule.timeout();
-    let deadline = tokio::time::sleep(timeout);
-    tokio::pin!(deadline);
-
-    let status = tokio::select! {
+    // A hook can leave its stdin pipe full. Budget delivery and exit together.
+    let result = tokio::select! {
         biased;
-        _ = cancel.cancelled() => {
-            solaris_tools::kill_tree(pid).await;
-            let _ = child.kill().await;
-            let _ = child.wait().await;
-            if let Some(task) = stdout_task { task.abort(); }
-            if let Some(task) = stderr_task { task.abort(); }
-            return SingleResult::Warning("cancelled".into());
-        }
-        _ = &mut deadline => {
-            solaris_tools::kill_tree(pid).await;
-            let _ = child.kill().await;
-            let _ = child.wait().await;
-            if let Some(task) = stdout_task { task.abort(); }
-            if let Some(task) = stderr_task { task.abort(); }
-            return SingleResult::Warning(format!("timed out after {}s", timeout.as_secs()));
-        }
-        result = child.wait() => match result {
-            Ok(status) => status,
-            Err(error) => {
-                solaris_tools::kill_tree(pid).await;
-                let _ = child.kill().await;
-                let _ = child.wait().await;
-                if let Some(task) = stdout_task { task.abort(); }
-                if let Some(task) = stderr_task { task.abort(); }
-                return SingleResult::Warning(format!("wait failed: {error}"));
+        _ = cancel.cancelled() => Err("cancelled".into()),
+        _ = tokio::time::sleep(timeout) => Err(format!("timed out after {}s", timeout.as_secs())),
+        result = async {
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(payload_bytes).await;
+                let _ = stdin.shutdown().await;
             }
-        },
+            child.wait().await
+        } => result.map_err(|error| format!("wait failed: {error}")),
+    };
+    let status = match result {
+        Ok(status) => status,
+        Err(message) => {
+            solaris_tools::kill_tree(pid).await;
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            if let Some(task) = stdout_task {
+                task.abort();
+            }
+            if let Some(task) = stderr_task {
+                task.abort();
+            }
+            return SingleResult::Warning(message);
+        }
     };
 
     let stdout_bytes = match stdout_task {
@@ -495,6 +485,42 @@ mod tests {
             matches!(post, HookOutcome::Allow { feedback: Some(ref msg), .. } if msg.contains("formatted ok")),
             "expected feedback outcome: {post:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn blocked_hook_stdin_obeys_timeout_and_cancellation() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let rule = HookRule {
+            matcher: None,
+            command: if cfg!(windows) {
+                "Start-Sleep -Seconds 12"
+            } else {
+                "sleep 12"
+            }
+            .into(),
+            timeout_secs: Some(1),
+        };
+        let payload = vec![b'x'; 4 * 1024 * 1024];
+        let cancel = Cancel::new();
+        let run = |rule| {
+            tokio::time::timeout(
+                Duration::from_secs(6),
+                execute_one(rule, &payload, dir.path(), &cancel),
+            )
+        };
+        let outcome = run(&rule)
+            .await
+            .expect("blocked stdin exceeded hook deadline");
+        assert!(matches!(outcome, SingleResult::Warning(message) if message.contains("timed out")));
+        let long = HookRule {
+            timeout_secs: Some(10),
+            ..rule.clone()
+        };
+        let (outcome, ()) = tokio::join!(run(&long), async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            cancel.cancel();
+        });
+        assert!(matches!(outcome, Ok(SingleResult::Warning(message)) if message == "cancelled"));
     }
 
     #[tokio::test]
