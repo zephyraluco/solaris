@@ -16,7 +16,7 @@ pub(crate) mod session_page;
 pub(crate) mod status_bar;
 pub(crate) mod transcript_pane;
 
-pub(crate) use approval::ApprovalPanel;
+pub(crate) use approval::{ApprovalDecision, ApprovalPanel};
 pub(crate) use bottom_dock::BottomAction;
 pub(crate) use prompt::PromptAction;
 pub(crate) use session_page::SessionContainer;

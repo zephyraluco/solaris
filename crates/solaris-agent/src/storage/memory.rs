@@ -301,6 +301,19 @@ impl Conversation {
             .insert(header.base_id.clone(), context);
         context
     }
+    pub(crate) fn mark_projection_sent(
+        &self,
+        header: &crate::context::projection::Header,
+    ) -> solaris_backend::ContextUsage {
+        let mut projections = self.projections.lock().unwrap_or_else(|p| p.into_inner());
+        let projection = projections.entry(header.base_id.clone()).or_default();
+        let context = projection.context(header, true);
+        self.published
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(header.base_id.clone(), context);
+        context
+    }
     pub(crate) fn observe_usage(
         &self,
         header: &crate::context::projection::Header,

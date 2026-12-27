@@ -8,6 +8,7 @@ pub enum Reload {
 }
 pub struct ResourceController {
     pub skills: Skills,
+    pub hooks: solaris_agent::LifecycleHooks,
     pub resource_paths: Option<ResourcePaths>,
     pub resource_rx: Option<UnboundedReceiver<std::io::Result<ResourceSnapshot>>>,
     pub reload_pending: bool,
@@ -41,6 +42,9 @@ impl ResourceController {
         match rx.try_recv() {
             Ok(result) => {
                 self.publication = None;
+                if let Ok(snapshot) = &result {
+                    self.hooks = snapshot.hooks.clone();
+                }
                 Some(result)
             }
             Err(tokio::sync::oneshot::error::TryRecvError::Empty) => None,
@@ -51,9 +55,14 @@ impl ResourceController {
         }
     }
 
-    pub fn new(skills: Skills, resource_paths: Option<ResourcePaths>) -> Self {
+    pub fn new(
+        skills: Skills,
+        hooks: solaris_agent::LifecycleHooks,
+        resource_paths: Option<ResourcePaths>,
+    ) -> Self {
         Self {
             skills,
+            hooks,
             resource_paths,
             resource_rx: None,
             reload_pending: false,

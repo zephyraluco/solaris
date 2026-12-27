@@ -4,7 +4,10 @@ use solaris_agent::{ExecutionSettings, PermissionEffect, PolicyProfile};
 
 pub fn requires_approval(settings: &ExecutionSettings, confirm_tools: bool) -> bool {
     confirm_tools
-        || settings.profile == PolicyProfile::Ask
+        || matches!(
+            settings.profile,
+            PolicyProfile::ConfirmMutations | PolicyProfile::ConfirmAll
+        )
         || settings
             .rules
             .iter()
@@ -15,8 +18,8 @@ pub fn with_approval(
     mut settings: ExecutionSettings,
     interactive_approval: bool,
 ) -> ExecutionSettings {
-    if interactive_approval && settings.profile == PolicyProfile::Trusted {
-        settings.profile = PolicyProfile::Ask;
+    if interactive_approval && settings.profile == PolicyProfile::AutoApprove {
+        settings.profile = PolicyProfile::ConfirmMutations;
     }
     settings
 }

@@ -1,13 +1,13 @@
 use anyhow::Result;
 use solaris::application::{
-    execution::{requires_approval, with_approval},
+    execution::with_approval,
     history::{ConnectionOverrides, find_session},
     session::{SessionTarget, build_agent, child_backend, open_journal},
 };
 use solaris_acp::{PreparedSession, SessionFactory};
 use solaris_agent::{
-    AgentOptions, ChannelApprover, ExecutionSettings, Mode, ResourcePaths, SessionStore,
-    ToolRegistry, ToolSelection,
+    AgentOptions, ChannelApprover, ExecutionSettings, Mode, ResourcePaths, SessionApprover,
+    SessionStore, ToolRegistry, ToolSelection,
 };
 use solaris_provider::{AuthStore, BackendOptions};
 use std::{
@@ -124,13 +124,16 @@ impl SessionFactory for Settings {
         let mut registry = self.registry.clone();
         mcp.register(&mut registry);
         let (approval_tx, approval_rx) = mpsc::unbounded_channel();
+        let session_approver = Arc::new(SessionApprover::new(Arc::new(ChannelApprover::new(
+            approval_tx,
+        ))));
         let mut options =
             AgentOptions::in_directory(cwd.to_owned()).with_selection(self.selection.clone());
-        // Always wire `ChannelApprover` so switching to `Mode::Ask` or having
-        // explicit `Ask` permission rules never falls back to silent `AlwaysApprove`.
-        options.approver = Arc::new(ChannelApprover::new(approval_tx));
+        // Always wire `ChannelApprover` (wrapped in `SessionApprover`) so
+        // `Mode::Default`, `Mode::Ask`, and explicit `Ask` permission rules all
+        // reach the IDE client through `PolicyApprover`.
+        options.approver = Arc::clone(&session_approver) as Arc<dyn solaris_agent::Approver>;
         options.execution = with_approval(self.execution.clone(), self.confirm_tools);
-        let always_ask = requires_approval(&options.execution, self.confirm_tools);
         options.questions = Some(Default::default());
         let children = factory.clone();
         let model = choice.model.clone();
@@ -150,7 +153,7 @@ impl SessionFactory for Settings {
             models,
             resolve: child_backend(move |model| factory(model)),
             approvals: approval_rx,
-            always_ask,
+            session_approver: Some(session_approver),
             guard: Box::new(mcp),
         }))
     }

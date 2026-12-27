@@ -5,13 +5,11 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use solaris_tui::components::editor::Editor;
-use solaris_tui::components::welcome::WelcomeData;
 use solaris_tui::layout::{self, Axis, Entry};
-use solaris_tui::selection::SelectionHandle;
 use solaris_tui::theme::Theme;
 
 use super::bottom_dock::BottomDock;
-use super::transcript_pane::TranscriptContainer;
+use super::transcript_pane::{TranscriptContainer, TranscriptRender};
 use solaris_tui::util::truncate_to_width;
 
 use crate::tui::state::{NoticeKind, SessionState};
@@ -35,16 +33,12 @@ impl SessionContainer {
         self.bottom.set_theme(theme);
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn render(
         &mut self,
         buf: &mut Buffer,
         area: Rect,
         session: &mut SessionState,
-        theme: &Theme,
-        spinner: Option<u16>,
-        welcome: Option<&WelcomeData>,
-        selection: &SelectionHandle,
+        ctx: &TranscriptRender<'_>,
         notice: Option<(NoticeKind, &str)>,
     ) {
         if area.width < 12 || area.height < 4 {
@@ -69,15 +63,14 @@ impl SessionContainer {
             ],
         );
 
-        self.transcript
-            .render(buf, rows[0], session, theme, spinner, welcome, selection);
+        self.transcript.render(buf, rows[0], session, ctx);
         if let Some((kind, text)) = notice {
             let style = match kind {
                 NoticeKind::Error => Style::default()
-                    .fg(theme.error)
+                    .fg(ctx.theme.error)
                     .add_modifier(Modifier::BOLD),
-                NoticeKind::Warning => Style::default().fg(theme.warning),
-                NoticeKind::Info => Style::default().fg(theme.muted),
+                NoticeKind::Warning => Style::default().fg(ctx.theme.warning),
+                NoticeKind::Info => Style::default().fg(ctx.theme.muted),
             };
             let text = format!(" {} {text}", kind.marker());
             buf.set_string(

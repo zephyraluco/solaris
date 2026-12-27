@@ -184,6 +184,7 @@ impl App {
             "clear" => self.open_clear_confirm(),
             "compact" => self.compact_now(),
             "context" => self.open_context(args),
+            "undo" => self.open_undo(args),
             "queue" => self.queue_follow_up(args),
             "skills" => self.open_skills(),
             "sessions" => self.open_sessions(false),

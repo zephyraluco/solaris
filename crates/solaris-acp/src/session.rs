@@ -5,7 +5,7 @@ use agent_client_protocol::{Error, v1::ConnectionTo};
 use futures::StreamExt;
 use solaris_agent::{
     AgentEvent, Approval, ApprovalRequest, ChildBackendFactory, Mode, Runtime, RuntimeCommand,
-    SessionRecord, SessionRuntime,
+    SessionAllowRule, SessionApprover, SessionRecord, SessionRuntime,
 };
 use std::{
     collections::HashMap,
@@ -30,7 +30,6 @@ pub(super) struct Session {
     _guard: Box<dyn Send + Sync>,
     pub(super) runtime: SessionRuntime,
     config: Mutex<Config>,
-    ask_mode: std::sync::atomic::AtomicBool,
     pub(super) operation: Arc<Mutex<()>>,
     pub(super) forms: bool,
 }
@@ -141,7 +140,7 @@ impl<F: SessionFactory> Server<F> {
             models,
             resolve,
             approvals: approval_rx,
-            always_ask,
+            session_approver,
             guard,
         } = self
             .factory
@@ -163,7 +162,6 @@ impl<F: SessionFactory> Server<F> {
             _guard: guard,
             runtime: self.runtime.open(agent).map_err(failure)?,
             config: Mutex::new(config),
-            ask_mode: std::sync::atomic::AtomicBool::new(mode == Mode::Ask),
             operation: Arc::default(),
             forms: self.forms.load(std::sync::atomic::Ordering::Relaxed),
         });
@@ -178,7 +176,7 @@ impl<F: SessionFactory> Server<F> {
                     approval_id,
                     approval_session,
                     approval_rx,
-                    always_ask,
+                    session_approver,
                 )
                 .await;
                 Ok(())
@@ -198,7 +196,7 @@ async fn approve_calls(
     id: SessionId,
     session: std::sync::Weak<Session>,
     mut requests: mpsc::UnboundedReceiver<ApprovalRequest>,
-    always_ask: bool,
+    session_approver: Option<Arc<SessionApprover>>,
 ) {
     loop {
         let request = tokio::select! {
@@ -216,20 +214,33 @@ async fn approve_calls(
         let Some(active) = session.upgrade() else {
             return;
         };
-        if !always_ask && !active.ask_mode.load(std::sync::atomic::Ordering::Relaxed) {
+        // Every request arriving here has already been gated by `PolicyApprover`
+        // for the active mode (`Default` confirms mutations, `Ask` confirms all,
+        // `Auto` only reaches here on explicit `Ask` rules, `Plan` never does).
+        if session_approver
+            .as_ref()
+            .is_some_and(|approver| approver.matches(&call))
+        {
             let _ = reply.send(Approval::Approved);
             continue;
         }
+        let rule = SessionAllowRule::for_call(&call);
+        let scope_label = rule.label();
         let request = RequestPermissionRequest::new(
             id.clone(),
             ToolCallUpdate::new(
                 call_id(active.runtime.snapshot().task_id, &call.id),
                 ToolCallUpdateFields::new()
-                    .title(call.name)
-                    .raw_input(call.input),
+                    .title(call.name.clone())
+                    .raw_input(call.input.clone()),
             ),
             vec![
                 PermissionOption::new("allow", "Allow once", PermissionOptionKind::AllowOnce),
+                PermissionOption::new(
+                    "allow_always",
+                    format!("Always allow {scope_label} (session)"),
+                    PermissionOptionKind::AllowAlways,
+                ),
                 PermissionOption::new("reject", "Reject", PermissionOptionKind::RejectOnce),
             ],
         );
@@ -239,13 +250,24 @@ async fn approve_calls(
             _ = reply.closed() => continue,
             response = connection.send_request(request).block_task() => response,
         };
-        let allowed = matches!(response, Ok(response) if matches!(response.outcome,
-            RequestPermissionOutcome::Selected(ref outcome) if outcome.option_id.0.as_ref() == "allow"));
-        let _ = reply.send(if allowed {
-            Approval::Approved
-        } else {
-            Approval::Denied
-        });
+        let selected = match response {
+            Ok(response) => match response.outcome {
+                RequestPermissionOutcome::Selected(outcome) => Some(outcome.option_id.0),
+                _ => None,
+            },
+            Err(_) => None,
+        };
+        let approval = match selected.as_deref() {
+            Some("allow") => Approval::Approved,
+            Some("allow_always") => {
+                if let Some(approver) = &session_approver {
+                    approver.allow(rule);
+                }
+                Approval::Approved
+            }
+            _ => Approval::Denied,
+        };
+        let _ = reply.send(approval);
     }
 }
 
@@ -469,10 +491,6 @@ pub(super) async fn configure(
     match request.config_id.0.as_ref() {
         "mode" => {
             config.mode = Mode::parse(value.0.as_ref()).ok_or_else(|| invalid("unknown mode"))?;
-            session.ask_mode.store(
-                config.mode == Mode::Ask,
-                std::sync::atomic::Ordering::Relaxed,
-            );
         }
         "model" if config.models.iter().any(|(id, _)| id == value.0.as_ref()) => {
             if session.runtime.snapshot().task_id.is_some() {

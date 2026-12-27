@@ -81,6 +81,11 @@ pub const PROMPT_SLASH_COMMANDS: &[SlashCommandSpec] = &[
         args: "[full|system|<turn>]",
     },
     SlashCommandSpec {
+        name: "undo",
+        description: "Undo a recent file change (latest or pick from list)",
+        args: "[last|<change-id>]",
+    },
+    SlashCommandSpec {
         name: "queue",
         description: "Run a prompt after the turn in flight",
         args: "<prompt>",

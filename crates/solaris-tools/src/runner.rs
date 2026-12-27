@@ -293,6 +293,7 @@ pub(crate) mod tests {
             cwd: Path::new(".").into(),
             temp_dir: std::env::temp_dir(),
             cancel: Cancel::new(),
+            file_state: None,
         };
         let cancel = ctx.cancel.clone();
         let command = command.to_owned();

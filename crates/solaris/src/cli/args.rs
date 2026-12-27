@@ -86,12 +86,27 @@ pub(super) struct Args {
     pub(super) confirm_tools: bool,
 
     /// Execution profile. Tool policy does not provide an OS sandbox.
-    #[arg(long, value_parser = ["trusted", "ask", "read-only"], default_value = "trusted")]
+    #[arg(
+        long,
+        value_parser = [
+            "auto-approve",
+            "confirm-mutations",
+            "confirm-all",
+            "read-only",
+            "trusted",
+            "ask",
+        ],
+        default_value = "auto-approve"
+    )]
     pub(super) policy: String,
 
     /// Optional per-run model step limit; the last step produces a text-only report.
     #[arg(long)]
     pub(super) steps: Option<NonZeroU32>,
+
+    /// Optional per-turn USD cost ceiling; stops cleanly before exceeding the budget.
+    #[arg(long, value_name = "USD")]
+    pub(super) max_budget_usd: Option<f64>,
 
     /// Maximum nested subagent depth; zero disables delegation.
     #[arg(long, default_value_t = 1)]

@@ -149,6 +149,8 @@ pub struct AppOptions {
     pub skills: Skills,
     /// Loaded global/project prompt instructions.
     pub prompt_context: PromptContext,
+    /// Loaded global/project lifecycle hooks.
+    pub hooks: solaris_agent::LifecycleHooks,
     /// Filesystem locations to revisit on /reload; absent in isolated callers.
     pub resource_paths: Option<ResourcePaths>,
     /// Whether a call that changes something is confirmed before it runs.
@@ -208,6 +210,7 @@ impl AppOptions {
             tools: ToolSelection::none(),
             skills: Skills::empty(),
             prompt_context: PromptContext::default(),
+            hooks: solaris_agent::LifecycleHooks::default(),
             resource_paths: None,
             ask_approval: false,
             journal: None,
@@ -277,6 +280,8 @@ pub struct App {
     connection_overrides: crate::application::history::ConnectionOverrides,
     /// The approver every rebuilt loop is wired with.
     approver: Arc<dyn Approver>,
+    /// Session-scoped allowlist layered in front of interactive confirmation.
+    session_approver: Option<Arc<solaris_agent::SessionApprover>>,
     execution: solaris_agent::ExecutionSettings,
     /// Calls waiting for the user's answer; `None` when the session approves
     /// everything without asking.
@@ -285,7 +290,12 @@ pub struct App {
     next_approval_id: u64,
     /// Answers the loop is still waiting for, keyed by approval ID so stacked
     /// overlays can be answered in any order without cross-matching.
-    pending_approvals: HashMap<u64, oneshot::Sender<Approval>>,
+    pending_approvals: HashMap<u64, PendingApproval>,
+}
+
+struct PendingApproval {
+    call: solaris_agent::ToolCall,
+    reply: oneshot::Sender<Approval>,
 }
 
 impl App {
@@ -314,6 +324,7 @@ impl App {
             tools,
             skills,
             prompt_context,
+            hooks,
             resource_paths,
             ask_approval,
             journal,
@@ -329,25 +340,42 @@ impl App {
         let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
         let registry = Arc::new(registry.unwrap_or_else(ToolRegistry::builtin));
 
-        // A session that asks before acting gets a channel the UI drains; one
-        // that does not approves everything, which is what a test wants.
-        let (approver, approval_rx): (Arc<dyn Approver>, _) = if ask_approval {
+        // A session that asks before acting gets a channel the UI drains,
+        // wrapped in a session-scoped allowlist; one that does not approves
+        // everything, which is what a test wants.
+        let (approver, session_approver, approval_rx): (
+            Arc<dyn Approver>,
+            Option<Arc<solaris_agent::SessionApprover>>,
+            _,
+        ) = if ask_approval {
             let (tx, rx) = unbounded_channel();
-            (Arc::new(ChannelApprover::new(tx)), Some(rx))
+            let session = Arc::new(solaris_agent::SessionApprover::new(Arc::new(
+                ChannelApprover::new(tx),
+            )));
+            (
+                Arc::clone(&session) as Arc<dyn Approver>,
+                Some(session),
+                Some(rx),
+            )
         } else {
-            (Arc::new(AlwaysApprove), None)
+            (Arc::new(AlwaysApprove), None, None)
         };
 
         let runtime = Arc::new(solaris_agent::Runtime::default());
         let choice = resolve_backend(&backend_factory, &auth, &mut config);
         let provider_config = Arc::clone(&choice.configuration);
         let model_source = Arc::clone(&choice.models);
+        let initial_resources = solaris_agent::ResourceSnapshot {
+            skills: skills.clone(),
+            prompt: prompt_context,
+            hooks: hooks.clone(),
+            warnings: Vec::new(),
+        };
         let agent = with_tools(
             choice,
             Arc::clone(&registry),
             &tools,
-            &skills,
-            &prompt_context,
+            &initial_resources,
             &cwd,
             Arc::clone(&approver),
             &execution,
@@ -383,7 +411,7 @@ impl App {
             discover_models,
         );
         let resources =
-            crate::application::resources::ResourceController::new(skills, resource_paths);
+            crate::application::resources::ResourceController::new(skills, hooks, resource_paths);
         let session_page = SessionContainer::new(editor, &theme);
         let mut app = Self {
             connection,
@@ -423,6 +451,7 @@ impl App {
             cwd,
             connection_overrides: Default::default(),
             approver,
+            session_approver,
             execution,
             approval_rx,
             next_approval_id: 0,
@@ -1613,7 +1642,7 @@ mod tests {
             let mut app = app();
             let (tx, mut rx) = unbounded_channel();
             let policy = solaris_agent::PolicyApprover {
-                profile: solaris_agent::PolicyProfile::Trusted,
+                profile: solaris_agent::PolicyProfile::AutoApprove,
                 read_only_tools: [name.to_owned()].into_iter().collect(),
                 cwd: app.cwd.clone(),
                 rules: vec![solaris_agent::PermissionRule {
@@ -1661,8 +1690,12 @@ mod tests {
     fn interactive_confirmation_uses_ask_semantics_without_raising_read_only_limits() {
         use solaris_agent::PolicyProfile;
         for (profile, expected) in [
-            (PolicyProfile::Trusted, PolicyProfile::Ask),
-            (PolicyProfile::Ask, PolicyProfile::Ask),
+            (PolicyProfile::AutoApprove, PolicyProfile::ConfirmMutations),
+            (
+                PolicyProfile::ConfirmMutations,
+                PolicyProfile::ConfirmMutations,
+            ),
+            (PolicyProfile::ConfirmAll, PolicyProfile::ConfirmAll),
             (PolicyProfile::ReadOnly, PolicyProfile::ReadOnly),
         ] {
             let mut options = AppOptions::new(
@@ -1774,6 +1807,86 @@ mod tests {
         assert!(app.pending_approvals.is_empty());
         let restored = rendered_text(&mut app, 80, 14);
         assert!(restored.contains("Ask anything"), "{restored}");
+    }
+
+    #[tokio::test]
+    async fn approval_panel_supports_session_allow_and_decline_with_feedback() {
+        let mut options = AppOptions::new(
+            fake_backend(),
+            Config::default(),
+            Rc::new(Cell::new(false)),
+            Rc::new(RefCell::new(Vec::new())),
+            Rc::new(Cell::new(false)),
+        );
+        options.ask_approval = true;
+        let mut app = App::new(options);
+
+        let (r1, a1) = oneshot::channel();
+        let (r2, a2) = oneshot::channel();
+        let (r3, a3) = oneshot::channel();
+        app.request_approval(ApprovalRequest {
+            call: ToolCall::new("c1", "edit", serde_json::json!({ "path": "a.rs" })),
+            reply: r1,
+        });
+        app.request_approval(ApprovalRequest {
+            call: ToolCall::new("c2", "edit", serde_json::json!({ "path": "b.rs" })),
+            reply: r2,
+        });
+        app.request_approval(ApprovalRequest {
+            call: ToolCall::new("c3", "bash", serde_json::json!({ "command": "rm -rf tmp" })),
+            reply: r3,
+        });
+
+        // Pressing `a` approves `edit` for the session and auto-approves the second queued `edit`.
+        app.handle_key(key(KeyCode::Char('a')));
+        assert_eq!(a1.await.expect("first edit"), Approval::Approved);
+        assert_eq!(
+            a2.await.expect("second edit auto-approved"),
+            Approval::Approved
+        );
+        assert_eq!(app.pending_approvals.len(), 1);
+
+        // Next call to `edit` through the session approver approves without prompting.
+        let future_edit = ToolCall::new("c4", "edit", serde_json::json!({ "path": "c.rs" }));
+        assert!(
+            app.session_approver
+                .as_ref()
+                .expect("session approver")
+                .matches(&future_edit)
+        );
+
+        // Remaining `bash` prompt: press `f`, type feedback, press Enter.
+        app.handle_key(key(KeyCode::Char('f')));
+        for ch in "use cargo clean".chars() {
+            app.handle_key(key(KeyCode::Char(ch)));
+        }
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(
+            a3.await.expect("bash declined with feedback"),
+            Approval::DeniedWithReason("use cargo clean".into())
+        );
+        assert!(app.pending_approvals.is_empty());
+    }
+
+    #[test]
+    fn slash_undo_last_restores_most_recent_file_change() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join("demo.txt");
+        std::fs::write(&file, "before\n").expect("seed file");
+
+        let mut app = app();
+        app.cwd = dir.path().to_path_buf();
+        let artifact_dir = app.changes_artifact_dir();
+        let ctx = solaris_tools::ToolContext::new(dir.path(), &artifact_dir);
+        let _ = solaris_tools::changes::commit(&file, Some(b"before\n"), b"after\n", &ctx)
+            .expect("commit change");
+        assert_eq!(std::fs::read_to_string(&file).expect("read"), "after\n");
+
+        app.submit("/undo last".into());
+        assert_eq!(
+            std::fs::read_to_string(&file).expect("read restored"),
+            "before\n"
+        );
     }
 
     #[test]

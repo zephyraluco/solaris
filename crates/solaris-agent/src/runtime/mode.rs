@@ -108,7 +108,13 @@ impl Mode {
 }
 
 /// The tools full-capability modes (`default`, `auto`, `ask`) declare.
-const DEFAULT_TOOLS: &[&str] = &["read", SHELL_TOOL, "edit", "write", "subagent"];
+///
+/// Read-only search tools (`grep`, `find`, `ls`) stay available alongside the
+/// shell so codebase exploration runs concurrently under the read lock, skips
+/// shell confirmation prompts in Default mode, and stays cross-platform.
+const DEFAULT_TOOLS: &[&str] = &[
+    "read", "grep", "find", "ls", SHELL_TOOL, "edit", "write", "subagent",
+];
 
 /// The tools Plan mode declares: it only looks.
 const PLAN_TOOLS: &[&str] = &["read", "grep", "find", "ls", "subagent"];
@@ -161,10 +167,12 @@ mod tests {
         for mode in [Mode::Default, Mode::Auto, Mode::Ask] {
             let tools = default_tool_names(mode);
             assert!(tools.contains(&"read"));
+            assert!(tools.contains(&"grep"));
+            assert!(tools.contains(&"find"));
+            assert!(tools.contains(&"ls"));
             assert!(tools.contains(&SHELL_TOOL));
             assert!(tools.contains(&"edit"));
             assert!(tools.contains(&"write"));
-            assert!(!tools.contains(&"grep"), "not in the default set");
         }
 
         let plan = default_tool_names(Mode::Plan);

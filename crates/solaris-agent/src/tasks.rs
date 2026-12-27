@@ -280,12 +280,17 @@ impl SubagentRunner {
         let child = if let Some(child) = self.services.jobs.child(task_id) {
             child
         } else {
+            // Subagents must never run the parent session's turn-level `Stop`
+            // hooks (e.g., test gates or desktop notifications), especially
+            // read-only `explore` subagents that cannot edit files.
+            let mut child_resources = self.resources.clone();
+            child_resources.hooks.stop.clear();
             let child = Arc::new(Agent::with_services(
                 choice,
                 registry,
                 options,
                 services,
-                self.resources.clone(),
+                child_resources,
             ));
             let journal = if let Some(parent) = &self.parent {
                 let result = if let Some(id) = &task.resume_id {

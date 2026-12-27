@@ -8,6 +8,8 @@ pub(crate) struct SessionServices {
     pub depth: u32,
     pub child_backend: Option<crate::ChildBackendFactory>,
     pub report: Option<ChildReport>,
+    /// Shared USD spend ledger for a budgeted turn and all subagents it spawns.
+    pub turn_budget: Option<Arc<std::sync::Mutex<f64>>>,
 }
 #[derive(Clone)]
 pub(crate) struct ChildReport {

@@ -19,6 +19,14 @@ pub(crate) struct TranscriptContainer {
     collapsible_mouse: CollapsibleInteraction<(usize, usize, bool)>,
 }
 
+/// Shared read-only inputs for rendering the transcript pane.
+pub(crate) struct TranscriptRender<'a> {
+    pub(crate) theme: &'a Theme,
+    pub(crate) spinner: Option<u16>,
+    pub(crate) welcome: Option<&'a WelcomeData>,
+    pub(crate) selection: &'a SelectionHandle,
+}
+
 impl TranscriptContainer {
     pub(crate) fn new() -> Self {
         Self {
@@ -69,26 +77,26 @@ impl TranscriptContainer {
             .handle_subagent_mouse(event, self.last_area, scroll, selected)
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn render(
         &mut self,
         buf: &mut Buffer,
         area: Rect,
         session: &mut SessionState,
-        theme: &Theme,
-        spinner: Option<u16>,
-        welcome: Option<&WelcomeData>,
-        selection: &SelectionHandle,
+        ctx: &TranscriptRender<'_>,
     ) {
         self.last_area = area;
         if area.width == 0 || area.height == 0 {
             return;
         }
 
-        selection.borrow_mut().release_document();
-        let lines = self
-            .view
-            .lines_with_optional_welcome(session, area, theme, spinner, welcome);
+        ctx.selection.borrow_mut().release_document();
+        let lines = self.view.lines_with_optional_welcome(
+            session,
+            area,
+            ctx.theme,
+            ctx.spinner,
+            ctx.welcome,
+        );
 
         let visible = area.height as usize;
         let max_scroll = lines.len().saturating_sub(visible);
@@ -105,7 +113,7 @@ impl TranscriptContainer {
         for (row, line) in lines.iter().skip(session.scroll).take(visible).enumerate() {
             buf.set_line(area.x, area.y + row as u16, line, area.width);
         }
-        selection
+        ctx.selection
             .borrow_mut()
             .set_document(area, session.scroll, self.view.document());
     }
@@ -133,18 +141,17 @@ mod tests {
         });
         let selection = Selection::handle();
         let area = Rect::new(0, 0, 80, 24);
+        let theme = Theme::dark();
+        let ctx = TranscriptRender {
+            theme: &theme,
+            spinner: None,
+            welcome: None,
+            selection: &selection,
+        };
         let mut render = |pane: &mut TranscriptContainer, chunk: &str| {
             session.active_turn_mut().unwrap().push_text(chunk);
             session.bump();
-            pane.render(
-                &mut Buffer::empty(area),
-                area,
-                &mut session,
-                &Theme::dark(),
-                None,
-                None,
-                &selection,
-            );
+            pane.render(&mut Buffer::empty(area), area, &mut session, &ctx);
         };
         render(&mut pane, "alpha");
         let first = Arc::as_ptr(&pane.view.document());

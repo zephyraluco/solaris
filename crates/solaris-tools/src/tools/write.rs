@@ -106,14 +106,29 @@ impl Tool for WriteTool {
                     }
                 };
                 let existed = before.is_some();
+                if let Some(state) = &ctx.file_state
+                    && let Err(message) =
+                        state.check_before_mutate(&absolute, &path, before.as_deref(), false)
+                {
+                    return ToolOutput::error(message);
+                }
 
                 if ctx.is_cancelled() {
                     return ToolOutput::error("the write was cancelled before it was written");
                 }
-                super::mutation::commit_change(absolute, before, content, ctx, &path, || {
-                    describe(&path, bytes, existed)
-                })
-                .await
+                let saved_bytes = content.as_bytes().to_vec();
+                let record_path = absolute.clone();
+                let output =
+                    super::mutation::commit_change(absolute, before, content, ctx, &path, || {
+                        describe(&path, bytes, existed)
+                    })
+                    .await;
+                if !output.is_error
+                    && let Some(state) = &ctx.file_state
+                {
+                    state.record(&record_path, &saved_bytes);
+                }
+                output
             })
             .await
     }

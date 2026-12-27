@@ -198,12 +198,14 @@ impl Startup {
         };
         let execution = solaris_agent::ExecutionSettings {
             profile: match args.policy.as_str() {
-                "ask" => solaris_agent::PolicyProfile::Ask,
+                "confirm-mutations" | "ask" => solaris_agent::PolicyProfile::ConfirmMutations,
+                "confirm-all" => solaris_agent::PolicyProfile::ConfirmAll,
                 "read-only" => solaris_agent::PolicyProfile::ReadOnly,
-                _ => solaris_agent::PolicyProfile::Trusted,
+                _ => solaris_agent::PolicyProfile::AutoApprove,
             },
             rules,
             steps: args.steps,
+            max_budget_usd: args.max_budget_usd.filter(|budget| *budget > 0.0),
             subagent_depth: args.subagent_depth,
         };
         let ask_approval =

@@ -69,7 +69,7 @@ impl App {
             BottomAction::Inline(InlineOutcome::Skill(outcome)) => {
                 self.apply_skill_outcome(outcome)
             }
-            BottomAction::Approval { id, accepted } => self.resolve_approval(id, accepted),
+            BottomAction::Approval { id, decision } => self.resolve_approval(id, decision),
         }
     }
 

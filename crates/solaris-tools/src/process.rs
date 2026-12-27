@@ -25,7 +25,9 @@ fn kill_command(pid: u32) -> std::process::Command {
     command
 }
 
-pub(crate) async fn kill_tree(pid: Option<u32>) {
+/// Terminate `pid` and all of its descendant processes (process group on Unix,
+/// `taskkill /T /F` on Windows).
+pub async fn kill_tree(pid: Option<u32>) {
     let Some(pid) = pid else {
         return;
     };

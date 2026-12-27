@@ -22,14 +22,17 @@ impl App {
 
         let spinner = self.session.is_streaming().then_some(self.spinner_frame);
         let welcome = self.session.turns.is_empty().then(|| self.welcome_data());
+        let ctx = crate::tui::containers::transcript_pane::TranscriptRender {
+            theme: &self.theme,
+            spinner,
+            welcome: welcome.as_ref(),
+            selection: &self.selection,
+        };
         self.session_page.render(
             buf,
             area,
             &mut self.session,
-            &self.theme,
-            spinner,
-            welcome.as_ref(),
-            &self.selection,
+            &ctx,
             self.notifications.current(),
         );
     }

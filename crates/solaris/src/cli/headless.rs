@@ -66,7 +66,15 @@ pub(super) fn run(
     }
     let succeeded = runtime.block_on(print_turn(&session, prompt, config.mode, args.json))?;
     if !succeeded {
-        anyhow::bail!("headless turn failed");
+        let reason = match session.snapshot().stop_reason {
+            Some(solaris_agent::StopReason::BudgetExceeded) => "budget_exceeded",
+            Some(solaris_agent::StopReason::LoopDetected) => "loop_detected",
+            Some(solaris_agent::StopReason::UserCancelled) => "user_cancelled",
+            Some(solaris_agent::StopReason::StepLimit) => "step_limit",
+            Some(solaris_agent::StopReason::Shutdown) => "shutdown",
+            _ => "execution_error",
+        };
+        anyhow::bail!("headless turn failed ({reason})");
     }
     Ok(())
 }
