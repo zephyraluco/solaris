@@ -220,6 +220,35 @@ impl AppOptions {
     }
 }
 
+/// Navigation can finish on a worker after the UI has superseded its request.
+/// Keep the inbox with the allowlist used by each cached runtime.
+#[derive(Default, Clone)]
+struct ApprovalSessions(Arc<std::sync::Mutex<HashMap<String, Arc<ApprovalInbox>>>>);
+
+struct ApprovalInbox {
+    approver: Arc<solaris_agent::SessionApprover>,
+    requests: std::sync::Mutex<UnboundedReceiver<ApprovalRequest>>,
+}
+
+impl ApprovalSessions {
+    fn inbox(&self, id: &str) -> Arc<ApprovalInbox> {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(id.to_owned())
+            .or_insert_with(|| {
+                let (tx, rx) = unbounded_channel();
+                Arc::new(ApprovalInbox {
+                    approver: Arc::new(solaris_agent::SessionApprover::new(Arc::new(
+                        ChannelApprover::new(tx),
+                    ))),
+                    requests: std::sync::Mutex::new(rx),
+                })
+            })
+            .clone()
+    }
+}
+
 /// The solaris application root component.
 pub struct App {
     connection: crate::application::connection::ConnectionController,
@@ -278,14 +307,9 @@ pub struct App {
     /// Directory relative tool paths resolve against.
     cwd: PathBuf,
     connection_overrides: crate::application::history::ConnectionOverrides,
-    /// The approver every rebuilt loop is wired with.
-    approver: Arc<dyn Approver>,
-    /// Session-scoped allowlist layered in front of interactive confirmation.
-    session_approver: Option<Arc<solaris_agent::SessionApprover>>,
+    approval_sessions: Option<ApprovalSessions>,
+    inbox: Option<Arc<ApprovalInbox>>,
     execution: solaris_agent::ExecutionSettings,
-    /// Calls waiting for the user's answer; `None` when the session approves
-    /// everything without asking.
-    approval_rx: Option<UnboundedReceiver<ApprovalRequest>>,
     /// Monotonic identifier correlating each approval prompt to its tool call.
     next_approval_id: u64,
     /// Answers the loop is still waiting for, keyed by approval ID so stacked
@@ -340,25 +364,13 @@ impl App {
         let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
         let registry = Arc::new(registry.unwrap_or_else(ToolRegistry::builtin));
 
-        // A session that asks before acting gets a channel the UI drains,
-        // wrapped in a session-scoped allowlist; one that does not approves
-        // everything, which is what a test wants.
-        let (approver, session_approver, approval_rx): (
-            Arc<dyn Approver>,
-            Option<Arc<solaris_agent::SessionApprover>>,
-            _,
-        ) = if ask_approval {
-            let (tx, rx) = unbounded_channel();
-            let session = Arc::new(solaris_agent::SessionApprover::new(Arc::new(
-                ChannelApprover::new(tx),
-            )));
-            (
-                Arc::clone(&session) as Arc<dyn Approver>,
-                Some(session),
-                Some(rx),
-            )
-        } else {
-            (Arc::new(AlwaysApprove), None, None)
+        let approval_sessions = ask_approval.then(ApprovalSessions::default);
+        let inbox = approval_sessions
+            .as_ref()
+            .map(|sessions| sessions.inbox(journal.as_ref().map_or("", |j| j.id())));
+        let approver: Arc<dyn Approver> = match &inbox {
+            Some(inbox) => inbox.approver.clone(),
+            None => Arc::new(AlwaysApprove),
         };
 
         let runtime = Arc::new(solaris_agent::Runtime::default());
@@ -377,7 +389,7 @@ impl App {
             &tools,
             &initial_resources,
             &cwd,
-            Arc::clone(&approver),
+            approver,
             &execution,
             &backend_factory,
             &auth,
@@ -450,10 +462,9 @@ impl App {
             registry,
             cwd,
             connection_overrides: Default::default(),
-            approver,
-            session_approver,
+            approval_sessions,
+            inbox,
             execution,
-            approval_rx,
             next_approval_id: 0,
             pending_approvals: HashMap::new(),
         };
@@ -638,8 +649,18 @@ mod tests {
         drop(second);
         let mut options = app_options();
         let first_id = first.id().to_owned();
+        options.ask_approval = true;
         options.journal = Some(first);
         let mut app = App::new(options);
+        let edit = ToolCall::new("edit", "edit", serde_json::json!({"path":"file"}));
+        let approver = |app: &App| {
+            app.inbox
+                .as_ref()
+                .expect("interactive session")
+                .approver
+                .clone()
+        };
+        approver(&app).allow(solaris_agent::SessionAllowRule::for_call(&edit));
         app.switch_session(&id, false);
         for _ in 0..1000 {
             app.tick();
@@ -650,6 +671,8 @@ mod tests {
         }
         assert_eq!(app.sessions.agent.journal().expect("journal").id(), id);
         assert_eq!(app.session.turns[0].reply, "saved answer");
+        assert!(!approver(&app).matches(&edit));
+        approver(&app).allow(solaris_agent::SessionAllowRule::for_call(&edit));
         // Fork a session other than the visible one, including when the runtime
         // still owns the source lease from an earlier visit.
         app.switch_session(&first_id, false);
@@ -664,6 +687,8 @@ mod tests {
             app.sessions.agent.journal().expect("journal").id(),
             first_id
         );
+        assert!(approver(&app).matches(&edit));
+        // A fork inherits neither the current nor the source session's grant.
         app.switch_session(&id, true);
         for _ in 0..1000 {
             app.tick();
@@ -674,6 +699,7 @@ mod tests {
         }
         let fork = app.sessions.agent.journal().expect("fork");
         assert_ne!(fork.id(), id);
+        assert!(!approver(&app).matches(&edit));
         assert_eq!(app.session.turns[0].reply, "saved answer");
         assert!(
             store
@@ -1849,9 +1875,10 @@ mod tests {
         // Next call to `edit` through the session approver approves without prompting.
         let future_edit = ToolCall::new("c4", "edit", serde_json::json!({ "path": "c.rs" }));
         assert!(
-            app.session_approver
+            app.inbox
                 .as_ref()
                 .expect("session approver")
+                .approver
                 .matches(&future_edit)
         );
 
