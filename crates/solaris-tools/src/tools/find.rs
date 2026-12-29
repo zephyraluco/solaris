@@ -92,12 +92,36 @@ impl Tool for FindTool {
             Err(error) => return error,
         };
 
+        let normalized = pattern.replace('\\', "/");
+        let normalized = normalized.trim_start_matches("./");
+        let matcher = if normalized.contains('/') {
+            let glob = if normalized.starts_with('/') || normalized.starts_with("**/") {
+                normalized.to_owned()
+            } else {
+                format!("**/{normalized}")
+            };
+            match glob::Pattern::new(&glob) {
+                Ok(pattern) => Some(pattern),
+                Err(error) => return ToolOutput::error(format!("invalid glob: {error}")),
+            }
+        } else {
+            None
+        };
+        let options = glob::MatchOptions {
+            require_literal_separator: true,
+            ..glob::MatchOptions::new()
+        };
         let mut paths: Vec<&str> = output
             .stdout
             .lines()
             .map(str::trim)
             .map(|line| line.strip_prefix("./").unwrap_or(line))
             .filter(|line| !line.is_empty() && *line != ".")
+            .filter(|path| {
+                matcher
+                    .as_ref()
+                    .is_none_or(|glob| glob.matches_with(path, options))
+            })
             .collect();
         paths.sort_by_cached_key(|path| path.to_lowercase());
 
@@ -160,11 +184,9 @@ mod tests {
     }
 
     #[test]
-    fn a_glob_with_a_separator_matches_whole_paths() {
-        let args = find_args("src/**/*.rs", ".");
-        assert!(args.contains(&"-path".to_string()), "{args:?}");
-        assert!(args.contains(&"src/*.rs".to_string()), "{args:?}");
-        assert!(args.contains(&"*/src/*.rs".to_string()), "{args:?}");
+    fn recursive_globs_filter_by_basename_before_capture() {
+        let args = find_args("src/**/main.rs", ".");
+        assert!(args.windows(2).any(|pair| pair == ["-name", "main.rs"]));
     }
 
     #[test]
@@ -260,5 +282,12 @@ mod tests {
 
         assert!(!result.is_error, "{}", result.text);
         assert_eq!(result.text, "src/main.rs\nsrc/nested/mod.rs");
+        std::fs::write(dir.join("src/notmain.rs"), "").unwrap();
+        std::fs::write(dir.join("src/nested/notmain.rs"), "").unwrap();
+        std::fs::write(dir.join("src/nested/main.rs"), "").unwrap();
+        let result = FindTool::new(Arc::new(crate::LocalRunner))
+            .run(json!({ "pattern": "src/**/main.rs" }), &context(&dir))
+            .await;
+        assert_eq!(result.text, "src/main.rs\nsrc/nested/main.rs");
     }
 }

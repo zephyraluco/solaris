@@ -103,39 +103,12 @@ pub(super) fn find_args(pattern: &str, search_path: &str) -> Vec<String> {
         "(".to_string(),
     ];
 
-    let mut normalized = pattern.replace('\\', "/");
-    while let Some(rest) = normalized.strip_prefix("**/") {
-        normalized = rest.to_string();
-    }
-    if let Some(rest) = normalized.strip_prefix("./") {
-        normalized = rest.to_string();
-    }
-
-    if normalized.contains('/') {
-        // `find -path` uses POSIX fnmatch where `*` matches `/`, so collapse
-        // `/**/` into `/*` and match both `<pattern>` (e.g. `src/a.rs`) and
-        // `*/<pattern>` (e.g. `./src/a.rs`).
-        let mut path_glob = normalized.replace("/**/", "/*");
-        while path_glob.contains("/**") {
-            path_glob = path_glob.replace("/**", "/*");
-        }
-        if path_glob.starts_with('*') || path_glob.starts_with('/') {
-            args.push("-path".to_string());
-            args.push(path_glob);
-        } else {
-            args.push("(".to_string());
-            args.push("-path".to_string());
-            args.push(path_glob.clone());
-            args.push("-o".to_string());
-            args.push("-path".to_string());
-            args.push(format!("*/{path_glob}"));
-            args.push(")".to_string());
-        }
-    } else {
-        args.push("-name".to_string());
-        args.push(normalized);
-    }
-
+    // Narrow candidates before the output cap. find -path lets '*' cross
+    // separators, so the caller checks directory components separately.
+    let normalized = pattern.replace('\\', "/");
+    let basename = normalized.rsplit('/').next().unwrap_or("*");
+    args.push("-name".to_string());
+    args.push(basename.to_string());
     args.push("-print".to_string());
     args.push(")".to_string());
     args
