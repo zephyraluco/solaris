@@ -129,69 +129,32 @@ impl Tool for GrepTool {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum GrepLineKind {
-    Match,
-    Context,
-}
-
-/// Classify a `grep -rnH` line (`path:NUM:text` vs `path-NUM-text`), ignoring a
-/// leading Windows drive letter (`C:`) and choosing the earliest valid numeric
-/// delimiter so colons/hyphens inside the matched line text cannot mislead it.
-fn classify_grep_line(line: &str) -> Option<GrepLineKind> {
-    let bytes = line.as_bytes();
-    let start = if matches!(bytes, [drive, b':', b'/' | b'\\', ..] if drive.is_ascii_alphabetic()) {
-        2
-    } else {
-        0
-    };
-
-    let mut i = start;
-    while i < bytes.len() {
-        let delim = bytes[i];
-        if (delim == b':' || delim == b'-') && i > start {
-            let mut j = i + 1;
-            while j < bytes.len() && bytes[j].is_ascii_digit() {
-                j += 1;
-            }
-            if j > i + 1 && j < bytes.len() && bytes[j] == delim {
-                return Some(if delim == b':' {
-                    GrepLineKind::Match
-                } else {
-                    GrepLineKind::Context
-                });
-            }
-        }
-        i += 1;
-    }
-    None
-}
-
-/// Parse `grep -rnHI` stdout into output lines, counting only match lines
-/// against `limit` while keeping context lines intact.
+/// With --null the filename ends at NUL. Only the separator after the
+/// line number distinguishes a match from context.
 fn parse_grep_output(stdout: &str, limit: usize) -> (Vec<String>, bool) {
     let mut lines = Vec::new();
-    let mut matches = 0usize;
-
+    let mut matches = 0;
     for raw in stdout.lines() {
-        let line = raw.trim_end_matches('\r');
-        if line.is_empty() || line == "--" {
+        let Some((path, record)) = raw.split_once('\0') else {
+            continue;
+        };
+        let number_len = record.bytes().take_while(u8::is_ascii_digit).count();
+        if number_len == 0 {
             continue;
         }
-        let cleaned = line.strip_prefix("./").unwrap_or(line);
-        match classify_grep_line(cleaned) {
-            Some(GrepLineKind::Match) => {
+        let separator = match record.as_bytes().get(number_len) {
+            Some(b':') => {
                 if matches >= limit {
                     return (lines, true);
                 }
                 matches += 1;
-                lines.push(cleaned.to_string());
+                ':'
             }
-            Some(GrepLineKind::Context) => {
-                lines.push(cleaned.to_string());
-            }
-            None => continue,
-        }
+            Some(b'-') => '-',
+            _ => continue,
+        };
+        let path = path.strip_prefix("./").unwrap_or(path);
+        lines.push(format!("{path}{separator}{record}"));
     }
 
     (lines, false)
@@ -231,6 +194,7 @@ mod tests {
                 "-r",
                 "-n",
                 "-H",
+                "--null",
                 "-I",
                 "--color=never",
                 "--exclude-dir=.git",
@@ -256,7 +220,7 @@ mod tests {
 
     #[test]
     fn single_letter_filenames_keep_their_matches() {
-        let (lines, capped) = parse_grep_output("./a:1:needle\n", 10);
+        let (lines, capped) = parse_grep_output("./a\x001:needle\n", 10);
         assert_eq!(lines, ["a:1:needle"]);
         assert!(!capped);
     }
@@ -264,10 +228,10 @@ mod tests {
     #[test]
     fn matches_and_context_are_rendered_and_windows_drives_are_handled() {
         let stdout = "\
-./src/a.rs:3:fn main() {\n\
-./src/a.rs-4-    body:80:ok\n\
+./src/a.rs\x003:fn main() {\n\
+./src/a.rs\x004-    body:80:ok\n\
 --\n\
-C:\\repo\\my-file.rs:9:fn main() {\n";
+C:\\repo\\my-file.rs\x009:fn main() {\n";
         let (lines, capped) = parse_grep_output(stdout, 10);
 
         assert_eq!(
@@ -284,7 +248,7 @@ C:\\repo\\my-file.rs:9:fn main() {\n";
     #[test]
     fn the_limit_counts_matches_and_reports_that_it_cut() {
         let stdout = (1..=5)
-            .map(|line| format!("a.rs:{line}:hit"))
+            .map(|line| format!("a.rs\x00{line}:hit"))
             .collect::<Vec<_>>()
             .join("\n");
         let (lines, capped) = parse_grep_output(&stdout, 2);
@@ -296,7 +260,7 @@ C:\\repo\\my-file.rs:9:fn main() {\n";
     #[tokio::test]
     async fn a_match_comes_back_as_a_line() {
         let dir = test_dir("grep-match");
-        let output = ok("src/a.rs:3:fn main() {\n".to_string());
+        let output = ok("src/a.rs\x003:fn main() {\n".to_string());
 
         let result = tool(output)
             .run(json!({ "pattern": "fn main" }), &context(&dir))
@@ -381,6 +345,25 @@ C:\\repo\\my-file.rs:9:fn main() {\n";
         let tool = tool(CommandOutput::default());
         assert_eq!(tool.name(), "grep");
         assert_eq!(tool.parameters()["required"][0], "pattern");
+    }
+
+    #[tokio::test]
+    async fn dated_filenames_respect_the_match_limit() {
+        if cfg!(windows) && !crate::has_git_bash() {
+            return;
+        }
+        let dir = test_dir("grep-dated");
+        std::fs::write(dir.join("report-2026-01.txt"), "hit one\nhit two\n").unwrap();
+        let result = GrepTool::new(Arc::new(crate::LocalRunner))
+            .run(json!({"pattern": "hit", "limit": 1}), &context(&dir))
+            .await;
+        assert!(
+            result.text.contains("report-2026-01.txt:1:hit one"),
+            "{}",
+            result.text
+        );
+        assert!(!result.text.contains("hit two"), "{}", result.text);
+        assert!(result.text.contains("stopped at 1"), "{}", result.text);
     }
 
     #[tokio::test]

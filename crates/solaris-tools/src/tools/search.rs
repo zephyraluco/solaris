@@ -179,6 +179,7 @@ pub(super) fn grep_cmd_args(
         "-r".to_string(),
         "-n".to_string(),
         "-H".to_string(),
+        "--null".to_string(),
         "-I".to_string(),
         "--color=never".to_string(),
         "--exclude-dir=.git".to_string(),
