@@ -134,10 +134,16 @@ impl Tool for GrepTool {
 fn parse_grep_output(stdout: &str, limit: usize) -> (Vec<String>, bool) {
     let mut lines = Vec::new();
     let mut matches = 0;
-    for raw in stdout.lines() {
-        let Some((path, record)) = raw.split_once('\0') else {
-            continue;
-        };
+    let mut remaining = stdout;
+    while let Some((path, tail)) = remaining.split_once('\0') {
+        // Context groups are separated by a standalone "--" line.
+        let path = path
+            .strip_prefix("--\n")
+            .or_else(|| path.strip_prefix("--\r\n"))
+            .unwrap_or(path);
+        let (record, rest) = tail.split_once('\n').unwrap_or((tail, ""));
+        remaining = rest;
+        let record = record.trim_end_matches('\r');
         let number_len = record.bytes().take_while(u8::is_ascii_digit).count();
         if number_len == 0 {
             continue;
@@ -216,6 +222,12 @@ mod tests {
         let args = grep_cmd_args("--version", ".", None, false, false, 0);
         let flag = args.iter().position(|arg| arg == "-e").expect("-e");
         assert_eq!(args[flag + 1], "--version");
+    }
+
+    #[test]
+    fn grep_preserves_newlines_inside_filenames() {
+        let (lines, _) = parse_grep_output("./foo\nbar.rs\x001:needle\n--\n./a\x002:hit\n", 10);
+        assert_eq!(lines, ["foo\nbar.rs:1:needle", "a:2:hit"]);
     }
 
     #[test]
