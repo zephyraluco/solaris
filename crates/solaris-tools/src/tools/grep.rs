@@ -140,7 +140,7 @@ enum GrepLineKind {
 /// delimiter so colons/hyphens inside the matched line text cannot mislead it.
 fn classify_grep_line(line: &str) -> Option<GrepLineKind> {
     let bytes = line.as_bytes();
-    let start = if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+    let start = if matches!(bytes, [drive, b':', b'/' | b'\\', ..] if drive.is_ascii_alphabetic()) {
         2
     } else {
         0
@@ -252,6 +252,13 @@ mod tests {
         let args = grep_cmd_args("--version", ".", None, false, false, 0);
         let flag = args.iter().position(|arg| arg == "-e").expect("-e");
         assert_eq!(args[flag + 1], "--version");
+    }
+
+    #[test]
+    fn single_letter_filenames_keep_their_matches() {
+        let (lines, capped) = parse_grep_output("./a:1:needle\n", 10);
+        assert_eq!(lines, ["a:1:needle"]);
+        assert!(!capped);
     }
 
     #[test]
