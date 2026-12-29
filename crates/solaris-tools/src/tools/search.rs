@@ -79,10 +79,18 @@ pub(super) fn search_output(
     ToolOutput::ok(text)
 }
 
+fn search_root(path: &str) -> String {
+    if cfg!(windows) {
+        path.replace('\\', "/")
+    } else {
+        path.to_owned()
+    }
+}
+
 /// Normalize a search root for `find` so paths starting with `-`, `!`, `(`, or
 /// `)` are never parsed as predicates.
 fn safe_find_path(search_path: &str) -> String {
-    let normalized = search_path.replace('\\', "/");
+    let normalized = search_root(search_path);
     if normalized.starts_with(['-', '!', '(', ')']) {
         format!("./{normalized}")
     } else {
@@ -177,7 +185,7 @@ pub(super) fn grep_cmd_args(
     args.push("-e".to_string());
     args.push(pattern.to_string());
     args.push("--".to_string());
-    args.push(search_path.replace('\\', "/"));
+    args.push(search_root(search_path));
     args
 }
 
@@ -190,4 +198,13 @@ fn normalize_grep_include(raw: &str) -> Option<String> {
     }
     let basename = normalized.rsplit('/').next().unwrap_or(&normalized);
     (!basename.is_empty()).then(|| basename.to_string())
+}
+
+#[cfg(unix)]
+#[test]
+fn unix_search_roots_preserve_literal_backslashes() {
+    let root = r"a\b";
+    let grep = grep_cmd_args("needle", root, None, false, false, 0);
+    assert_eq!(grep.last().unwrap(), root);
+    assert_eq!(find_args("*", root)[0], root);
 }
