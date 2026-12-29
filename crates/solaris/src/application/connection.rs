@@ -12,10 +12,10 @@ pub(crate) fn replace_connection(
     choice: BackendChoice,
     factory: &BackendFactory,
     auth: &AuthStore,
-) -> solaris_agent::RuntimeCommand {
+) -> solaris_runtime::RuntimeCommand {
     let factory = Arc::clone(factory);
     let auth = auth.clone();
-    solaris_agent::RuntimeCommand::ReplaceConnection {
+    solaris_runtime::RuntimeCommand::ReplaceConnection {
         connection: super::assembly::agent_backend(choice),
         children: Some(super::session::child_backend(move |model| {
             factory(&auth, model)

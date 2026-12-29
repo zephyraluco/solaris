@@ -1,4 +1,5 @@
-use solaris_agent::{Runtime, RuntimeCommand, RuntimeEvent, SessionRuntime};
+use solaris_agent::RuntimeEvent;
+use solaris_runtime::{Runtime, RuntimeCommand, SessionRuntime};
 use std::sync::{
     Arc,
     atomic::{AtomicUsize, Ordering},
@@ -7,7 +8,7 @@ use tokio::sync::mpsc;
 
 /// Backpressure reaches the subscription, which repairs lag from durable events.
 pub struct SessionFeed {
-    subscription: Option<solaris_agent::RuntimeSubscription>,
+    subscription: Option<solaris_runtime::RuntimeSubscription>,
     receiver: Option<mpsc::Receiver<Result<RuntimeEvent, String>>>,
     task: Option<tokio::task::AbortHandle>,
     failed: bool,
@@ -81,7 +82,7 @@ pub enum CommandTarget {
 pub struct CommandOutcome {
     pub session_id: String,
     pub target: CommandTarget,
-    pub result: Result<solaris_agent::RuntimeSnapshot, String>,
+    pub result: Result<solaris_runtime::RuntimeSnapshot, String>,
 }
 pub struct SessionController {
     pub navigation: super::navigation::Navigation,

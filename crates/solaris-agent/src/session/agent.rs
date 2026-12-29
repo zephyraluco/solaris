@@ -13,8 +13,8 @@ use crate::context::prompt;
 use crate::context::skills::Skills;
 use crate::execution::{self, DEFAULT_MAX_PARALLEL, TurnInput};
 use crate::policy::approver::{AlwaysApprove, Approver};
-use crate::runtime::mode::Mode;
-use crate::runtime::queue::Queue;
+use crate::session::mode::Mode;
+use crate::session::queue::Queue;
 use crate::storage::memory::Conversation;
 use crate::tasks::{SubagentRunner, SubagentTool};
 use crate::{ConnectionConfig, InputError, PromptContext, ResourceSnapshot, expand_input};
@@ -123,7 +123,7 @@ pub struct Agent {
     registry: Arc<ToolRegistry>,
     options: AgentOptions,
     read_only_tools: std::collections::BTreeSet<String>,
-    services: crate::runtime::services::SessionServices,
+    services: crate::session::services::SessionServices,
     /// Stops the turn in flight, tools included.
     cancel: Cancel,
     /// The conversation every turn extends.
@@ -149,7 +149,7 @@ impl Agent {
             choice,
             registry,
             options,
-            crate::runtime::services::SessionServices {
+            crate::session::services::SessionServices {
                 jobs,
                 ..Default::default()
             },
@@ -160,7 +160,7 @@ impl Agent {
         choice: ConnectionConfig,
         registry: Arc<ToolRegistry>,
         options: AgentOptions,
-        services: crate::runtime::services::SessionServices,
+        services: crate::session::services::SessionServices,
         mut resources: ResourceSnapshot,
     ) -> Self {
         let registry = if options.questions.is_some() && registry.get("question").is_none() {
@@ -233,7 +233,7 @@ impl Agent {
         journal: Arc<crate::SessionJournal>,
     ) -> Result<(), crate::StoreError> {
         let _lease =
-            crate::runtime::TurnLease::acquire(Arc::clone(&self.active)).ok_or_else(|| {
+            crate::session::TurnLease::acquire(Arc::clone(&self.active)).ok_or_else(|| {
                 crate::StoreError::Invalid("cannot attach a journal during a turn".into())
             })?;
         self.services.jobs.restore(&journal)?;
@@ -245,14 +245,22 @@ impl Agent {
             .map_or(Ok(()), |error| Err(crate::StoreError::Invalid(error)))
     }
 
-    pub(crate) fn install_jobs(&mut self, jobs: crate::Jobs) -> Result<(), crate::StoreError> {
+    /// Install the host's child-session driver before starting the first turn.
+    pub fn with_child_sessions(mut self, factory: crate::ChildSessionFactory) -> Self {
+        self.services.child_session = Some(factory);
+        self
+    }
+
+    /// Join a shared job registry before the session starts.
+    pub fn install_jobs(&mut self, jobs: crate::Jobs) -> Result<(), crate::StoreError> {
         if let Some(journal) = self.journal() {
             jobs.restore(&journal)?;
         }
         self.services.jobs = jobs;
         Ok(())
     }
-    pub(crate) fn has_notifications(&self) -> bool {
+    /// Whether background work can wake an idle session.
+    pub fn has_notifications(&self) -> bool {
         self.conversation.error().is_none()
             && (!self.jobs().pending(&self.session_id()).is_empty()
                 || !self
@@ -281,14 +289,11 @@ impl Agent {
         self.attach_images(vec![image])
     }
 
-    pub(crate) fn attach_images(
-        &self,
-        images: Vec<solaris_backend::InlineImage>,
-    ) -> Result<(), String> {
+    pub fn attach_images(&self, images: Vec<solaris_backend::InlineImage>) -> Result<(), String> {
         if images.is_empty() {
             return Ok(());
         }
-        let _lease = crate::runtime::TurnLease::acquire(Arc::clone(&self.active))
+        let _lease = crate::session::TurnLease::acquire(Arc::clone(&self.active))
             .ok_or_else(|| "cannot attach an image during a turn".to_string())?;
         if self.capabilities().image_input != solaris_backend::Support::Supported {
             return Err("model image support is not confirmed; configure models.json or choose a vision model".into());
@@ -316,8 +321,40 @@ impl Agent {
         self.services.jobs.cancel(&self.session_id(), id)
     }
 
-    pub(crate) fn questions(&self) -> Option<crate::Questions> {
-        self.options.questions.clone()
+    /// Check whether this agent owns a live question.
+    pub fn is_question_pending(&self, id: &str) -> bool {
+        self.options
+            .questions
+            .as_ref()
+            .is_some_and(|q| q.contains(&self.session_id(), id))
+    }
+
+    /// List live questions for this session, excluding replayed history.
+    pub fn pending_questions(&self) -> Vec<crate::QuestionRequest> {
+        self.options
+            .questions
+            .as_ref()
+            .map_or_else(Vec::new, |q| q.pending(&self.session_id()))
+    }
+
+    /// Deliver a response only to a question owned by this session.
+    pub fn answer_question(
+        &self,
+        id: &str,
+        response: crate::QuestionResponse,
+    ) -> Result<(), String> {
+        self.options
+            .questions
+            .as_ref()
+            .ok_or("interactive questions are unavailable")?
+            .reply(&self.session_id(), id, response)
+    }
+
+    /// Queue expanded input against this session and its own journal.
+    pub fn enqueue_prepared(&self, text: &str, follow_up: bool) -> Result<(), crate::StoreError> {
+        self.services
+            .jobs
+            .enqueue(&self.session_id(), text, follow_up, self.journal())
     }
 
     /// A handle that stops a turn in flight: a running command is killed and no
@@ -331,7 +368,7 @@ impl Agent {
 
     /// Replace transport credentials at an idle boundary without losing the
     /// conversation, queued input, resources, tools or cancellation handle.
-    pub(crate) fn with_refreshed_backend(&self, choice: ConnectionConfig) -> Self {
+    pub fn with_refreshed_backend(&self, choice: ConnectionConfig) -> Self {
         // Persistence failures are retained by the conversation and block the
         // next request, including callers whose refresh API cannot return errors.
         self.conversation
@@ -395,10 +432,16 @@ impl Agent {
         self.conversation.clear();
         self.file_state.clear();
     }
-    pub(crate) fn clear_checked(&self) -> Result<(), String> {
-        self.conversation.clear();
-        self.file_state.clear();
+
+    /// Clear the conversation and report persistence errors.
+    pub fn clear_checked(&self) -> Result<(), String> {
+        self.clear();
         self.conversation.error().map_or(Ok(()), Err)
+    }
+
+    /// Stop subsequent turns after a journal error.
+    pub fn fail(&self, error: impl std::fmt::Display) {
+        self.conversation.failed(error);
     }
 
     /// How many messages the model will be sent next turn.
@@ -407,9 +450,6 @@ impl Agent {
     /// application has that the agent cannot state more honestly: what the
     /// conversation costs is the provider's to say, and it says it per turn in
     /// the usage.
-    pub(crate) fn fail(&self, error: impl std::fmt::Display) {
-        self.conversation.failed(error);
-    }
     pub fn conversation_len(&self) -> usize {
         self.conversation.len()
     }
@@ -420,14 +460,14 @@ impl Agent {
     /// nothing worth summarizing or the model would not produce one.
     #[cfg(test)]
     pub(crate) async fn compact(&self) -> Option<usize> {
-        let lease = crate::runtime::TurnLease::acquire(Arc::clone(&self.active))?;
+        let lease = crate::session::TurnLease::acquire(Arc::clone(&self.active))?;
         self.compact_with_lease(lease).await
     }
 
     /// Acquire the session turn lease synchronously and run manual compaction
     /// in the background, streaming its single outcome event.
-    pub(crate) fn start_compact(self: &Arc<Self>) -> Option<AgentEventStream> {
-        let lease = crate::runtime::TurnLease::acquire(Arc::clone(&self.active))?;
+    pub fn start_compact(self: &Arc<Self>) -> Option<AgentEventStream> {
+        let lease = crate::session::TurnLease::acquire(Arc::clone(&self.active))?;
         let agent = Arc::clone(self);
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         tokio::spawn(async move {
@@ -443,7 +483,7 @@ impl Agent {
         })))
     }
 
-    async fn compact_with_lease(&self, _lease: crate::runtime::TurnLease) -> Option<usize> {
+    async fn compact_with_lease(&self, _lease: crate::session::TurnLease) -> Option<usize> {
         let cancel = self.cancel.begin_turn();
         let inner: Arc<dyn solaris_backend::ModelConnector> =
             Arc::new(crate::execution::connection::ExecutionConnector {
@@ -613,7 +653,7 @@ impl Agent {
         if self.capabilities().tool_calling == solaris_backend::Support::Unsupported {
             return Vec::new();
         }
-        crate::runtime::mode::select_tools(&self.registry, mode, &self.options.selection)
+        crate::session::mode::select_tools(&self.registry, mode, &self.options.selection)
             .into_iter()
             .filter(|tool| tool.name() != "question" || self.options.questions.is_some())
             .filter(|tool| {
@@ -707,16 +747,8 @@ impl Agent {
         expand_input(text, &resources.skills)
     }
 
-    /// Run one turn over `prompt`, streaming what it produces.
-    ///
-    /// The turn runs in its own task, so the caller can keep drawing while a
-    /// command runs; dropping the stream abandons it. A failure to answer is an
-    /// [`AgentEvent::Error`](crate::AgentEvent::Error) in the stream rather than
-    /// a start-up error, because the loop is what finds out.
-    ///
-    /// The prompt is recorded in the conversation before anything is asked, so a
-    /// turn that is abandoned still leaves what the user said.
-    pub(crate) fn run_pending(&self, mode: Mode) -> AgentEventStream {
+    /// Drain durable input before continuing an idle session.
+    pub fn run_pending(&self, mode: Mode) -> AgentEventStream {
         let mut opening = Vec::new();
         for input in self.jobs().pending_inputs(&self.session_id(), true) {
             if let Err(error) = self
@@ -741,8 +773,18 @@ impl Agent {
         Box::pin(futures::stream::iter(opening).chain(self.run_turn("", mode)))
     }
 
-    pub(crate) fn run_turn(&self, prompt: impl Into<String>, mode: Mode) -> AgentEventStream {
-        let Some(lease) = crate::runtime::TurnLease::acquire(Arc::clone(&self.active)) else {
+    /// Run one turn over `prompt`, streaming what it produces.
+    ///
+    /// The turn runs in its own task, so the caller can keep drawing while a
+    /// command runs; dropping the stream abandons it. A failure to answer is an
+    /// [`AgentEvent::Error`](crate::AgentEvent::Error) in the stream rather than
+    /// a start-up error, because the loop is what finds out.
+    ///
+    /// The prompt is recorded in the conversation before anything is asked, so a
+    /// turn that is abandoned still leaves what the user said.
+    /// Use the session host in solaris-runtime for child execution and event replay.
+    pub fn run_turn(&self, prompt: impl Into<String>, mode: Mode) -> AgentEventStream {
+        let Some(lease) = crate::session::TurnLease::acquire(Arc::clone(&self.active)) else {
             return Box::pin(futures::stream::once(async {
                 crate::AgentEvent::Error("session already has an active turn".into())
             }));
@@ -1234,7 +1276,7 @@ mod tests {
     fn attachment_boundaries_take_the_same_lease_as_a_turn() {
         let original = agent(Scripted::new(Vec::new()));
         let lease =
-            crate::runtime::TurnLease::acquire(Arc::clone(&original.active)).expect("lease");
+            crate::session::TurnLease::acquire(Arc::clone(&original.active)).expect("lease");
         let directory = tempfile::tempdir().expect("directory");
         let store =
             crate::SessionStore::open(&directory.path().join("sessions.sqlite")).expect("store");

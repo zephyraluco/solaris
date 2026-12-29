@@ -99,7 +99,7 @@ pub(crate) struct SubagentRunner {
     pub parent: Option<Arc<crate::SessionJournal>>,
     pub registry: Arc<ToolRegistry>,
     pub options: AgentOptions,
-    pub services: crate::runtime::services::SessionServices,
+    pub services: crate::session::services::SessionServices,
     pub resources: ResourceSnapshot,
     pub mode: Mode,
 }
@@ -229,7 +229,7 @@ impl SubagentRunner {
         // An explicit allowlist/exclusion applies to the child too. Explore can
         // search/list even when Build's default declaration prefers the shell.
         let tools =
-            crate::runtime::mode::select_tools(&self.registry, mode, &self.options.selection)
+            crate::session::mode::select_tools(&self.registry, mode, &self.options.selection)
                 .into_iter()
                 .filter(|tool| tool.name() != SUBAGENT_TOOL && tool.name() != "question")
                 .filter(|tool| mode != Mode::Plan || tool.is_read_only())
@@ -251,7 +251,7 @@ impl SubagentRunner {
         // A child has its own run policy and accounting; only permission rules are inherited.
         let mut services = self.services.clone();
         services.depth = self.services.depth + 1;
-        services.report = Some(crate::runtime::services::ChildReport {
+        services.report = Some(crate::session::services::ChildReport {
             task_id: task_id.to_owned(),
             totals: Arc::clone(&totals),
             tx: task.background.then(|| tx.clone()),
@@ -333,9 +333,13 @@ impl SubagentRunner {
             child
         };
         let session_id = child.journal().map(|journal| journal.id().to_owned());
-        if let Err(error) = self.services.jobs.register_child(task_id, &child) {
-            return ToolOutput::error(error.to_string());
-        }
+        let Some(open) = self.services.child_session else {
+            return ToolOutput::error("subagent execution requires a session host");
+        };
+        let session = match self.services.jobs.register_child(task_id, &child, open) {
+            Ok(session) => session,
+            Err(error) => return ToolOutput::error(error.to_string()),
+        };
         if let Some(session_id) = &session_id {
             let _ = tx.send(AgentEvent::SubagentSession {
                 task_id: task_id.to_string(),
@@ -343,23 +347,15 @@ impl SubagentRunner {
             });
         }
         let cancel = child.cancel_handle();
-        let session = self
-            .services
-            .jobs
-            .child_runtime(task_id)
-            .expect("registered child runtime");
         let prompt = format!(
             "You are an isolated {:?} subagent. Complete only the task below and return a concise final report with findings, changed files, verification and limitations. Follow the configured delegation depth.\n\n{}",
             task.agent, task.prompt
         );
-        let stream = match session
-            .execute(crate::RuntimeCommand::Prompt { text: prompt, mode })
-            .await
-        {
+        let mut stream = match session.prompt(prompt, mode).await {
             Ok(stream) => stream,
             Err(error) => return ToolOutput::error(error),
         };
-        let mut stream: AgentEventStream = Box::pin(stream.map(|event| event.event));
+
         // A dropped parent future must also stop its child, including when the
         // child is waiting on network IO or on an approval.
         let _cancel_on_drop = CancelOnDrop(cancel.clone());

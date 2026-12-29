@@ -10,6 +10,7 @@ description = "ACP v1 stdio server for Solaris"
 workspace = true
 
 [dependencies]
+solaris-runtime.workspace = true
 agent-client-protocol = { version = "5.4.0", features = ["stdio"] }
 anyhow.workspace = true
 base64.workspace = true

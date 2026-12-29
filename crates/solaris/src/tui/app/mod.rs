@@ -373,7 +373,7 @@ impl App {
             None => Arc::new(AlwaysApprove),
         };
 
-        let runtime = Arc::new(solaris_agent::Runtime::default());
+        let runtime = Arc::new(solaris_runtime::Runtime::default());
         let choice = resolve_backend(&backend_factory, &auth, &mut config);
         let provider_config = Arc::clone(&choice.configuration);
         let model_source = Arc::clone(&choice.models);
@@ -838,8 +838,8 @@ mod tests {
     ///
     /// The provider id is what the model picker reads its catalogue with, so a
     /// test that needs one has to resolve a backend that carries it.
-    fn fake_session(provider: &'static str) -> Arc<solaris_agent::SessionRuntime> {
-        Arc::new(solaris_agent::SessionRuntime::new(Agent::new(
+    fn fake_session(provider: &'static str) -> Arc<solaris_runtime::SessionRuntime> {
+        Arc::new(solaris_runtime::SessionRuntime::new(Agent::new(
             crate::agent_backend(BackendChoice {
                 models: Arc::new(solaris_provider::UnavailableModels),
                 configuration: Default::default(),

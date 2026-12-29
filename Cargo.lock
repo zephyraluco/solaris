@@ -3573,6 +3573,7 @@ dependencies = [
  "solaris-agent",
  "solaris-mcp",
  "solaris-provider",
+ "solaris-runtime",
  "solaris-tools",
  "solaris-tui",
  "tempfile",
@@ -3591,6 +3592,7 @@ dependencies = [
  "futures",
  "solaris-agent",
  "solaris-mcp",
+ "solaris-runtime",
  "solaris-tools",
  "tokio",
 ]
@@ -3670,6 +3672,24 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "url",
+]
+
+[[package]]
+name = "solaris-runtime"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "futures",
+ "rig-agent",
+ "rig-core",
+ "rig-memory",
+ "serde_json",
+ "solaris-agent",
+ "solaris-backend",
+ "solaris-tools",
+ "solaris-types",
+ "tempfile",
+ "tokio",
 ]
 
 [[package]]

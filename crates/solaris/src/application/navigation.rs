@@ -1,6 +1,7 @@
 //! Serialized session loading. Superseded results cannot replace the visible session.
-use solaris_agent::{SessionInfo, SessionJournal, SessionRecord, SessionRuntime};
+use solaris_agent::{SessionInfo, SessionJournal, SessionRecord};
 use solaris_provider::{AuthStore, BackendChoice};
+use solaris_runtime::SessionRuntime;
 use std::sync::{
     Arc,
     atomic::{AtomicU64, Ordering},
@@ -18,7 +19,7 @@ pub struct OpenSession {
     pub id: String,
     pub fork: bool,
     pub cwd: std::path::PathBuf,
-    pub runtime: Arc<solaris_agent::Runtime>,
+    pub runtime: Arc<solaris_runtime::Runtime>,
     pub config: super::config::Config,
     pub auth: AuthStore,
     pub factory: super::connection::BackendFactory,

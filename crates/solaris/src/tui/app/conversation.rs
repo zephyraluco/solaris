@@ -39,7 +39,7 @@ impl App {
         }
         match self.sessions.agent.expand_input(text) {
             Ok(prepared) if !prepared.trim().is_empty() => {
-                self.runtime_command(solaris_agent::RuntimeCommand::PreparedQueue {
+                self.runtime_command(solaris_runtime::RuntimeCommand::PreparedQueue {
                     text: prepared,
                 });
                 self.notifications.info(format!(
@@ -129,7 +129,10 @@ impl App {
         let errors = self.sessions.runtime_error_tx.clone();
         tokio::spawn(async move {
             let mut dropped = None;
-            match agent.execute(solaris_agent::RuntimeCommand::Compact).await {
+            match agent
+                .execute(solaris_runtime::RuntimeCommand::Compact)
+                .await
+            {
                 Ok(mut stream) => {
                     while let Some(event) = stream.next().await {
                         if let AgentEvent::Compacted { dropped: count } = event.event {
@@ -197,7 +200,7 @@ impl App {
         self.spinner_frame = 0;
 
         self.sessions.dispatch_prompt(
-            solaris_agent::RuntimeCommand::Prompt {
+            solaris_runtime::RuntimeCommand::Prompt {
                 text: prompt,
                 mode: self.config.mode,
             },

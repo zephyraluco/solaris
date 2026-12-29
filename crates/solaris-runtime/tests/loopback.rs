@@ -155,7 +155,7 @@ fn registry() -> Arc<ToolRegistry> {
 ///
 /// A gateway answers no catalogue, so the tool is named outright rather than
 /// left to a mode's default set.
-fn agent(addr: SocketAddr, dir: &Path) -> solaris_agent::SessionRuntime {
+fn agent(addr: SocketAddr, dir: &Path) -> solaris_runtime::SessionRuntime {
     let choice = ConnectionConfig {
         backend: Arc::new(backend(addr)),
         provider_id: None,
@@ -167,7 +167,7 @@ fn agent(addr: SocketAddr, dir: &Path) -> solaris_agent::SessionRuntime {
         only: vec!["read".to_string()],
         ..Default::default()
     };
-    solaris_agent::SessionRuntime::new(Agent::new(
+    solaris_runtime::SessionRuntime::new(Agent::new(
         choice,
         registry(),
         AgentOptions::in_directory(dir)
@@ -177,7 +177,7 @@ fn agent(addr: SocketAddr, dir: &Path) -> solaris_agent::SessionRuntime {
 }
 
 /// Read a turn's stream to its end.
-async fn drain(agent: &solaris_agent::SessionRuntime, prompt: &str) -> Vec<AgentEvent> {
+async fn drain(agent: &solaris_runtime::SessionRuntime, prompt: &str) -> Vec<AgentEvent> {
     let mut stream = test_support::run_turn(agent, prompt, Mode::Default).await;
     let mut events = Vec::new();
     while let Some(event) = stream.next().await {
@@ -448,7 +448,7 @@ async fn manual_native_compaction_obeys_cancellation_and_releases_the_connection
         registry(),
         options,
     );
-    let agent = solaris_agent::SessionRuntime::new(agent);
+    let agent = solaris_runtime::SessionRuntime::new(agent);
     agent.attach_journal(Arc::clone(&journal)).unwrap();
     let cancel = agent.cancel_handle();
     tokio::spawn(async move {
@@ -510,7 +510,7 @@ async fn native_compaction_uses_sdk_limits_and_persists_the_sdk_summary_state() 
         registry(),
         options,
     );
-    let agent = solaris_agent::SessionRuntime::new(agent);
+    let agent = solaris_runtime::SessionRuntime::new(agent);
     agent.attach_journal(Arc::clone(&journal)).unwrap();
     assert_eq!(test_support::compact(&agent).await, Some(2));
     let memory =
@@ -536,5 +536,4 @@ async fn native_compaction_uses_sdk_limits_and_persists_the_sdk_summary_state() 
 #[path = "support/mod.rs"]
 mod test_support;
 
-#[path = "support/memory.rs"]
-mod memory;
+use solaris_agent::test_support::memory;

@@ -1,6 +1,6 @@
 use crate::UsageKind;
 use crate::identity::new_id;
-use crate::runtime::services::SessionServices;
+use crate::session::services::SessionServices;
 use crate::storage::memory::Conversation;
 use async_trait::async_trait;
 use solaris_backend::{BackendError, ModelConnector};

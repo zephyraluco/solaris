@@ -14,6 +14,7 @@ path = "src/main.rs"
 workspace = true
 
 [dependencies]
+solaris-runtime.workspace = true
 solaris-acp.workspace = true
 solaris-mcp = { workspace = true }
 unicode-segmentation = { workspace = true }
@@ -36,6 +37,7 @@ chrono = { workspace = true }
 arboard = { version = "3", default-features = false }
 
 [dev-dependencies]
+solaris-runtime = { workspace = true, features = ["test-utils"] }
 solaris-agent = { workspace = true, features = ["test-utils"] }
 rig-core.workspace = true
 tempfile = { workspace = true }

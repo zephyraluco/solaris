@@ -15,7 +15,7 @@ use solaris_backend::ContextUsage;
 
 use crate::context::projection::Header;
 use crate::context::resources::ResourceSnapshot;
-use crate::runtime::mode::Mode;
+use crate::session::mode::Mode;
 
 /// A named contributor to the model context (such as a tool schema or rule file).
 #[derive(Debug, Clone, PartialEq, Eq)]

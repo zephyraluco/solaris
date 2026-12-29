@@ -6,9 +6,8 @@ use anyhow::Result;
 use futures::StreamExt;
 use serde_json::{Value, json};
 use solaris::application::{execution::with_approval, session::build_agent};
-use solaris_agent::{
-    AgentEvent, ExecutionSettings, Mode, RuntimeCommand, SessionJournal, SessionRuntime,
-};
+use solaris_agent::{AgentEvent, ExecutionSettings, Mode, SessionJournal};
+use solaris_runtime::{RuntimeCommand, SessionRuntime};
 
 use super::{Args, Startup};
 
@@ -45,7 +44,7 @@ pub(super) fn run(
     if ask_approval || config.mode == Mode::Ask {
         options.approver = Arc::new(solaris_agent::DenyAll);
     }
-    let sessions = solaris_agent::Runtime::default();
+    let sessions = solaris_runtime::Runtime::default();
     let session = sessions.open(build_agent(
         choice,
         Arc::new(registry),

@@ -20,12 +20,12 @@ impl ResourceController {
     }
     pub fn publish(
         &mut self,
-        session: std::sync::Arc<solaris_agent::SessionRuntime>,
+        session: std::sync::Arc<solaris_runtime::SessionRuntime>,
         snapshot: ResourceSnapshot,
     ) {
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.publication = Some(rx);
-        let request = session.dispatch(solaris_agent::RuntimeCommand::ReplaceResources {
+        let request = session.dispatch(solaris_runtime::RuntimeCommand::ReplaceResources {
             resources: snapshot.clone(),
         });
         tokio::spawn(async move {
