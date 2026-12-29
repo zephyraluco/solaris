@@ -22,8 +22,10 @@ use crate::tools::write::WriteTool;
 
 /// Every tool this build implements, by name.
 ///
-/// Windows defaults to `powershell` and also allows opting into `bash` (via Git
-/// Bash / `shell_path`) or `cmd`. Unix only registers `bash`.
+/// On Windows, `bash` (Git Bash) is preferred when a Git environment is
+/// available, falling back to `powershell` (which itself falls back to
+/// `cmd /C`). All three remain registered so callers can still opt into any of
+/// them explicitly. Unix only registers `bash`.
 pub const BUILTIN_TOOLS: &[&str] = &[
     "read",
     "bash",
@@ -36,8 +38,18 @@ pub const BUILTIN_TOOLS: &[&str] = &[
     "ls",
 ];
 
-/// The default shell tool for this platform.
-pub const SHELL_TOOL: &str = if cfg!(windows) { "powershell" } else { "bash" };
+/// The default shell tool for the current host environment.
+///
+/// - On Unix: always `"bash"`.
+/// - On Windows: `"bash"` when a Git Bash environment is detected, otherwise
+///   `"powershell"` (which falls back to `cmd /C` if PowerShell is absent).
+pub fn default_shell_tool() -> &'static str {
+    if cfg!(windows) && !crate::tools::shell::has_git_bash() {
+        "powershell"
+    } else {
+        "bash"
+    }
+}
 
 /// The tools a session can declare.
 #[derive(Clone)]
@@ -59,8 +71,8 @@ impl ToolRegistry {
         )
     }
 
-    /// A registry that reaches ripgrep, fd and the shell through `commands` and
-    /// `shell`.
+    /// A registry that reaches `grep`, `find` and the shell through `commands`
+    /// and `shell`.
     ///
     /// The seam a test stands in: the suite runs the whole tool set without
     /// either search program installed and without spawning a shell.
@@ -321,7 +333,9 @@ mod tests {
     }
 
     /// The default set the tests declare: the same shape a session starts from.
-    const DEFAULTS: &[&str] = &["read", SHELL_TOOL, "edit", "write"];
+    fn defaults() -> [&'static str; 4] {
+        ["read", default_shell_tool(), "edit", "write"]
+    }
 
     fn registry() -> ToolRegistry {
         ToolRegistry::with_runners(
@@ -337,7 +351,7 @@ mod tests {
     #[test]
     fn the_registry_holds_the_platform_shells() {
         let registry = registry();
-        assert!(registry.get(SHELL_TOOL).is_some());
+        assert!(registry.get(default_shell_tool()).is_some());
         if cfg!(windows) {
             assert!(registry.get("powershell").is_some());
             assert!(registry.get("bash").is_some());
@@ -353,10 +367,11 @@ mod tests {
     #[test]
     fn the_default_set_is_what_a_plain_selection_declares() {
         let registry = registry();
+        let defaults = defaults();
 
-        let declared = names(&registry.select(DEFAULTS, &ToolSelection::none()));
+        let declared = names(&registry.select(&defaults, &ToolSelection::none()));
         assert!(declared.contains(&"read".to_string()));
-        assert!(declared.contains(&SHELL_TOOL.to_string()));
+        assert!(declared.contains(&default_shell_tool().to_string()));
         assert!(declared.contains(&"edit".to_string()));
         assert!(declared.contains(&"write".to_string()));
         assert!(
@@ -373,13 +388,14 @@ mod tests {
     #[test]
     fn an_allowlist_replaces_the_default_set() {
         let registry = registry();
+        let defaults = defaults();
         let selection = ToolSelection {
             only: vec!["read".to_string(), "grep".to_string()],
             ..Default::default()
         };
 
         assert_eq!(
-            names(&registry.select(DEFAULTS, &selection)),
+            names(&registry.select(&defaults, &selection)),
             vec!["grep", "read"]
         );
     }
@@ -387,11 +403,12 @@ mod tests {
     #[test]
     fn additions_and_removals_edit_the_default_set() {
         let registry = registry();
+        let defaults = defaults();
         let added = ToolSelection {
             add: vec!["grep".to_string()],
             ..Default::default()
         };
-        let selected = names(&registry.select(DEFAULTS, &added));
+        let selected = names(&registry.select(&defaults, &added));
         assert!(selected.contains(&"grep".to_string()));
         assert!(selected.contains(&"read".to_string()), "the rest is kept");
 
@@ -399,7 +416,7 @@ mod tests {
             remove: vec!["write".to_string()],
             ..Default::default()
         };
-        let selected = names(&registry.select(DEFAULTS, &removed));
+        let selected = names(&registry.select(&defaults, &removed));
         assert!(!selected.contains(&"write".to_string()));
         assert!(selected.contains(&"edit".to_string()));
     }
@@ -407,6 +424,7 @@ mod tests {
     #[test]
     fn a_star_pattern_selects_a_family_of_tools() {
         let registry = registry();
+        let defaults = defaults();
         let selection = ToolSelection {
             only: vec!["*d".to_string()],
             ..Default::default()
@@ -416,13 +434,13 @@ mod tests {
         } else {
             vec!["find", "read"]
         };
-        assert_eq!(names(&registry.select(DEFAULTS, &selection)), expected);
+        assert_eq!(names(&registry.select(&defaults, &selection)), expected);
 
         let selection = ToolSelection {
             only: vec!["gr*".to_string()],
             ..Default::default()
         };
-        assert_eq!(names(&registry.select(DEFAULTS, &selection)), vec!["grep"]);
+        assert_eq!(names(&registry.select(&defaults, &selection)), vec!["grep"]);
     }
 
     #[test]
@@ -473,7 +491,8 @@ mod tests {
     #[test]
     fn every_tool_describes_itself() {
         let registry = registry();
-        for tool in registry.select(DEFAULTS, &ToolSelection::none()) {
+        let defaults = defaults();
+        for tool in registry.select(&defaults, &ToolSelection::none()) {
             assert!(!tool.description().is_empty(), "{}", tool.name());
             assert_eq!(
                 tool.parameters()["type"],

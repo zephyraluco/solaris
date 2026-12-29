@@ -40,6 +40,9 @@ pub(super) fn print_config(startup: &Startup) -> Result<()> {
         .filter(|value| !value.is_empty())
         .map(|value| value.to_string_lossy().into_owned())
         .or_else(|| settings.shell_path.clone())
+        .or_else(|| {
+            solaris_agent::detect_git_bash().map(|path| path.to_string_lossy().into_owned())
+        })
     {
         println!("shell path: {shell_path}");
     }

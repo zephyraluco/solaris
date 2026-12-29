@@ -363,24 +363,30 @@ async fn execute_one(
 
 fn spawn_shell(command: &str, cwd: &Path) -> Result<tokio::process::Child, String> {
     #[cfg(windows)]
-    let candidates: &[(&str, &[&str])] = &[
-        (
-            "pwsh",
+    let candidates: Vec<(std::path::PathBuf, &'static [&'static str])> = {
+        let mut list = Vec::new();
+        if let Some(git_bash) = solaris_tools::detect_git_bash() {
+            list.push((git_bash, &["-c"][..]));
+        }
+        list.push((
+            std::path::PathBuf::from("pwsh"),
             &["-NoLogo", "-NoProfile", "-NonInteractive", "-Command"],
-        ),
-        (
-            "powershell",
+        ));
+        list.push((
+            std::path::PathBuf::from("powershell"),
             &["-NoLogo", "-NoProfile", "-NonInteractive", "-Command"],
-        ),
-        ("cmd", &["/C"]),
-    ];
+        ));
+        list.push((std::path::PathBuf::from("cmd"), &["/C"]));
+        list
+    };
     #[cfg(unix)]
-    let candidates: &[(&str, &[&str])] = &[("sh", &["-c"])];
+    let candidates: Vec<(std::path::PathBuf, &'static [&'static str])> =
+        vec![(std::path::PathBuf::from("sh"), &["-c"])];
 
     let mut last_error = String::new();
     for (program, flags) in candidates {
-        let mut cmd = Command::new(program);
-        cmd.args(*flags)
+        let mut cmd = Command::new(&program);
+        cmd.args(flags)
             .arg(command)
             .current_dir(cwd)
             .stdin(Stdio::piped())
@@ -395,10 +401,10 @@ fn spawn_shell(command: &str, cwd: &Path) -> Result<tokio::process::Child, Strin
         match cmd.spawn() {
             Ok(child) => return Ok(child),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                last_error = format!("`{program}` not found");
+                last_error = format!("`{}` not found", program.display());
                 continue;
             }
-            Err(error) => return Err(format!("could not spawn `{program}`: {error}")),
+            Err(error) => return Err(format!("could not spawn `{}`: {error}", program.display())),
         }
     }
     Err(format!("no shell available for hook ({last_error})"))
@@ -443,15 +449,17 @@ mod tests {
     #[tokio::test]
     async fn pre_tool_use_exit_two_blocks_and_exit_zero_allows_with_feedback() {
         let dir = tempfile::tempdir().expect("tempdir");
-        #[cfg(windows)]
-        let block_cmd = "[Console]::Error.WriteLine('dangerous command blocked'); exit 2";
-        #[cfg(unix)]
-        let block_cmd = "echo 'dangerous command blocked' >&2; exit 2";
-
-        #[cfg(windows)]
-        let ok_cmd = "Write-Output 'formatted ok'; exit 0";
-        #[cfg(unix)]
-        let ok_cmd = "echo 'formatted ok'; exit 0";
+        let use_posix = solaris_tools::default_shell_tool() == "bash";
+        let block_cmd = if use_posix {
+            "echo 'dangerous command blocked' >&2; exit 2"
+        } else {
+            "[Console]::Error.WriteLine('dangerous command blocked'); exit 2"
+        };
+        let ok_cmd = if use_posix {
+            "echo 'formatted ok'; exit 0"
+        } else {
+            "Write-Output 'formatted ok'; exit 0"
+        };
 
         let hooks = LifecycleHooks {
             pre_tool_use: vec![HookRule {
@@ -492,10 +500,10 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let rule = HookRule {
             matcher: None,
-            command: if cfg!(windows) {
-                "Start-Sleep -Seconds 12"
-            } else {
+            command: if solaris_tools::default_shell_tool() == "bash" {
                 "sleep 12"
+            } else {
+                "Start-Sleep -Seconds 12"
             }
             .into(),
             timeout_secs: Some(1),
@@ -526,10 +534,11 @@ mod tests {
     #[tokio::test]
     async fn hook_timeout_kills_process_tree_and_returns_warning() {
         let dir = tempfile::tempdir().expect("tempdir");
-        #[cfg(windows)]
-        let slow_cmd = "Start-Sleep -Seconds 30";
-        #[cfg(unix)]
-        let slow_cmd = "sleep 30";
+        let slow_cmd = if solaris_tools::default_shell_tool() == "bash" {
+            "sleep 30"
+        } else {
+            "Start-Sleep -Seconds 30"
+        };
 
         let hooks = LifecycleHooks {
             pre_tool_use: vec![HookRule {

@@ -55,7 +55,7 @@ solaris 是一个用 Rust 从零写起的终端 AI 助手。它是一个全屏 T
 
 - **Rust 1.85 或更高版本** —— 工作区使用 2024 edition。
 - 一个能渲染 24 位色的终端（Windows Terminal、iTerm2、Alacritty、Kitty 等）。
-- [ripgrep](https://github.com/BurntSushi/ripgrep) 与 [fd](https://github.com/sharkdp/fd)，供 `grep` 与 `find` 使用；没有它们，其余部分照常工作。
+- 标准 `grep` 与 `find`，供 `grep` 与 `find` 工具使用（Linux/macOS 自带；Windows 会自动优先查找 Git for Windows 的 `usr/bin` 目录或 `PATH` 中的 GNU 工具）；没有它们，其余部分照常工作。
 
 ## 从源码构建
 
@@ -73,8 +73,8 @@ cargo build --release
 ## 运行
 
 - **Linux/macOS**：使用系统 `bash` 与原生 POSIX 路径。
-- **Windows**：默认使用原生 PowerShell（优先 `pwsh`，其次 `powershell`，均不可用时回退到 `cmd /C`，启用 `-NonInteractive` 并统一 UTF-8 输出）与系统 `PATH`，无需额外运行时。
-  - 可通过 `--tools +bash,-powershell` 切换到本机 Git Bash（自动探测 Git for Windows 与 `PATH`），或 `--tools +cmd,-powershell` 显式使用 `cmd.exe`。
+- **Windows**：优先检测本机 Git 环境（依次检查 `PATH` 中的 `git.exe`、常见 Git for Windows 安装路径及非 WSL 的 `bash.exe`），存在时默认使用 Git Bash（`bash`）；未检测到 Git 时自动退化为原生 PowerShell（优先 `pwsh`，其次 `powershell`，均不可用时回退到 `cmd /C`，启用 `-NonInteractive` 并统一 UTF-8 输出）。
+  - 也可通过 `--tools +powershell,-bash` 或 `--tools +cmd,-bash` 显式切换为 PowerShell / `cmd.exe`。
   - 可在 `settings.json` 中配置 `shell_path`（或设置环境变量 `SOLARIS_SHELL_PATH`）指定自定义 shell 路径，并用 `shell_command_prefix` 配置命令初始化前缀。
 
 ```bash
@@ -184,7 +184,7 @@ solaris --exclude-tools 'bash'
 
 条目是工具名或模式，其中 `*` 匹配任意长度字符。若整个列表只由 `+name` 与 `-name` 组成，它就是在模式默认集合上增删，而不是替换 —— 这正是「只加一个工具、不必把其余挨个写出来」的用法。`--print-config` 会打印你启动的那个模式最终解析出的工具列表。
 
-`grep` 与 `find` 是 shell out 到 [ripgrep](https://github.com/BurntSushi/ripgrep) 与 [fd](https://github.com/sharkdp/fd)，而不是另写一遍：它们本来就懂 `.gitignore`、遍历目录也快，重写一份只会逐渐走样。两者请自行安装，或者用 `--tools` 把它们排除掉；缺失时工具会告诉你该装什么，而不是让整轮失败。
+`grep` 与 `find` 直接 shell out 到标准的 `grep` 与 `find`（自动跳过 `.git` 目录），无需额外安装第三方搜索工具；在 Windows 上会自动定位 Git for Windows 附带的 `usr/bin/grep.exe` 与 `usr/bin/find.exe`（并避开 `System32\find.exe`）。若环境缺失，工具会给出明确提示而不会让整轮失败，也可以通过 `--tools` 排除。
 
 每个结果都会回给模型，失败也一样：文件不存在、命令退出码非零、调用参数不合规，都是模型可以处置的事，而不是这一轮的终点。输出会被截断以保证一轮的成本可控 —— 读取类保留前 2000 行或 50KB，命令类保留末尾（失败信息通常在那里）—— 被截断的命令会把完整输出写入一个文件并在结果里报出路径，模型可以分段读回去。
 

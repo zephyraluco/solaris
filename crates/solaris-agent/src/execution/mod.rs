@@ -3109,30 +3109,32 @@ mod tests {
     async fn lifecycle_hooks_block_pre_tool_append_post_tool_and_gate_stop() {
         let dir = tempfile::tempdir().expect("tempdir");
 
-        #[cfg(windows)]
-        let pre_block = "[Console]::Error.WriteLine('policy blocked'); exit 2";
-        #[cfg(unix)]
-        let pre_block = "echo 'policy blocked' >&2; exit 2";
-
-        #[cfg(windows)]
-        let post_note = "Write-Output 'lint passed'; exit 0";
-        #[cfg(unix)]
-        let post_note = "echo 'lint passed'; exit 0";
+        let use_posix = solaris_tools::default_shell_tool() == "bash";
+        let pre_block = if use_posix {
+            "echo 'policy blocked' >&2; exit 2"
+        } else {
+            "[Console]::Error.WriteLine('policy blocked'); exit 2"
+        };
+        let post_note = if use_posix {
+            "echo 'lint passed'; exit 0"
+        } else {
+            "Write-Output 'lint passed'; exit 0"
+        };
 
         // Stop hook blocks once (creating a marker file) and allows the second time.
         let marker = dir.path().join("stop-once.flag");
-        #[cfg(windows)]
-        let stop_once = format!(
-            "if (Test-Path '{}') {{ exit 0 }} else {{ Set-Content -Path '{}' -Value '1'; [Console]::Error.WriteLine('run tests first'); exit 2 }}",
-            marker.display(),
-            marker.display()
-        );
-        #[cfg(unix)]
-        let stop_once = format!(
-            "if [ -f '{}' ]; then exit 0; else touch '{}'; echo 'run tests first' >&2; exit 2; fi",
-            marker.display(),
-            marker.display()
-        );
+        let stop_once = if use_posix {
+            let posix_marker = marker.display().to_string().replace('\\', "/");
+            format!(
+                "if [ -f '{posix_marker}' ]; then exit 0; else touch '{posix_marker}'; echo 'run tests first' >&2; exit 2; fi"
+            )
+        } else {
+            format!(
+                "if (Test-Path '{}') {{ exit 0 }} else {{ Set-Content -Path '{}' -Value '1'; [Console]::Error.WriteLine('run tests first'); exit 2 }}",
+                marker.display(),
+                marker.display()
+            )
+        };
 
         let hooks = crate::LifecycleHooks {
             pre_tool_use: vec![crate::HookRule {

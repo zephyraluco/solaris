@@ -25,8 +25,9 @@ pub use solaris_backend::{BackendError, ContextUsage, ModelClient, ModelConnecto
 pub use solaris_types::{ToolCall, ToolResult, ToolSpec};
 // The tools, as the application sees them: what to hold, and what to hand in.
 pub use solaris_tools::{
-    BUILTIN_TOOLS, Cancel, CommandOutput, CommandRunner, LocalRunner, SHELL_TOOL, ShellOptions,
-    Tool, ToolContext, ToolOutput, ToolRegistry, ToolSelection,
+    BUILTIN_TOOLS, Cancel, CommandOutput, CommandRunner, LocalRunner, ShellOptions, Tool,
+    ToolContext, ToolOutput, ToolRegistry, ToolSelection, default_shell_tool, detect_git_bash,
+    has_git_bash,
 };
 
 pub use storage::{SessionInfo, SessionJournal, SessionRecord, SessionStore, StoreError};

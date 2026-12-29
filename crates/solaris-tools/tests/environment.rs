@@ -1,6 +1,6 @@
 use serde_json::json;
 use solaris_tools::environment::{ExecutionEnvironment, display_path};
-use solaris_tools::{SHELL_TOOL, ToolContext, ToolRegistry};
+use solaris_tools::{ToolContext, ToolRegistry, default_shell_tool, has_git_bash};
 
 #[tokio::test]
 async fn file_tools_share_the_shell_path_namespace_and_undo() {
@@ -54,11 +54,16 @@ async fn file_tools_share_the_shell_path_namespace_and_undo() {
 fn environment_describes_the_execution_contract() {
     let description = ExecutionEnvironment.description();
     if cfg!(windows) {
-        assert!(description.contains("PowerShell"));
-        assert!(description.contains("cmd.exe"));
-        assert_eq!(SHELL_TOOL, "powershell");
+        if has_git_bash() {
+            assert!(description.contains("Git Bash"), "{description}");
+            assert_eq!(default_shell_tool(), "bash");
+        } else {
+            assert!(description.contains("PowerShell"), "{description}");
+            assert!(description.contains("cmd.exe"), "{description}");
+            assert_eq!(default_shell_tool(), "powershell");
+        }
     } else {
-        assert!(description.contains("System Bash"));
-        assert_eq!(SHELL_TOOL, "bash");
+        assert!(description.contains("System Bash"), "{description}");
+        assert_eq!(default_shell_tool(), "bash");
     }
 }

@@ -820,13 +820,15 @@ async fn an_explicit_child_model_failure_is_reported_without_falling_back() {
 async fn subagent_does_not_inherit_parent_stop_hooks() {
     let dir = tempfile::tempdir().expect("tempdir");
     let marker = dir.path().join("stop-ran.log");
-    #[cfg(windows)]
-    let stop_cmd = format!(
-        "Add-Content -Path '{}' -Value 'stop'; exit 0",
-        marker.display()
-    );
-    #[cfg(unix)]
-    let stop_cmd = format!("echo stop >> '{}'; exit 0", marker.display());
+    let stop_cmd = if solaris_agent::default_shell_tool() == "bash" {
+        let posix_marker = marker.display().to_string().replace('\\', "/");
+        format!("echo stop >> '{posix_marker}'; exit 0")
+    } else {
+        format!(
+            "Add-Content -Path '{}' -Value 'stop'; exit 0",
+            marker.display()
+        )
+    };
 
     let model = Arc::new(Model::new("explore"));
     let options = AgentOptions::in_directory(dir.path());

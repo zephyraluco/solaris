@@ -166,7 +166,7 @@ impl InspectingBackend {
                 read("second"),
                 AgentEvent::ToolCall(ToolCall::new(
                     "command",
-                    solaris_agent::SHELL_TOOL,
+                    solaris_agent::default_shell_tool(),
                     serde_json::json!({"command":"echo solaris-shell-output"}),
                 )),
                 read("third"),

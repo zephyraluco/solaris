@@ -10,7 +10,11 @@ impl ExecutionEnvironment {
     /// User-facing execution contract for the host shell and paths.
     pub fn description(self) -> &'static str {
         if cfg!(windows) {
-            "Windows with PowerShell (falling back to cmd.exe if PowerShell is unavailable). Use native Windows paths and the session working directory. Programs come from the system PATH."
+            if crate::tools::shell::has_git_bash() {
+                "Windows with Git Bash (bash). Prefer POSIX shell syntax in bash; native Windows paths and programs on the system PATH are available."
+            } else {
+                "Windows with PowerShell (falling back to cmd.exe if PowerShell is unavailable). Use native Windows paths and the session working directory. Programs come from the system PATH."
+            }
         } else {
             "System Bash and system tools. Use native POSIX paths and the session working directory."
         }

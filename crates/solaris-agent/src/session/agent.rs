@@ -899,7 +899,7 @@ mod tests {
     use futures::StreamExt;
     use serde_json::{Value, json};
     use solaris_backend::{BackendError, ModelConnector, Usage};
-    use solaris_tools::{SHELL_TOOL, Tool, ToolContext, ToolOutput};
+    use solaris_tools::{Tool, ToolContext, ToolOutput, default_shell_tool};
     use solaris_types::ToolCall;
 
     #[tokio::test]
@@ -1514,7 +1514,7 @@ mod tests {
 
         let build = agent.tool_names(Mode::Default);
         assert!(build.contains(&"read".to_string()));
-        assert!(build.contains(&SHELL_TOOL.to_string()));
+        assert!(build.contains(&default_shell_tool().to_string()));
         assert!(build.contains(&"edit".to_string()));
         assert!(build.contains(&"write".to_string()));
 
