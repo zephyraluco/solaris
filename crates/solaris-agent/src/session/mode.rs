@@ -1,7 +1,7 @@
 //! The mode a session runs in, and the tools each mode declares.
 
 use serde::{Deserialize, Serialize};
-use solaris_tools::SHELL_TOOL;
+use solaris_tools::default_shell_tool;
 
 /// Agent operating mode; decides which tools a turn declares and how tool
 /// approvals behave.
@@ -107,13 +107,23 @@ impl Mode {
     }
 }
 
-/// The tools full-capability modes (`default`, `auto`, `ask`) declare.
-///
-/// Read-only search tools (`grep`, `find`, `ls`) stay available alongside the
-/// shell so codebase exploration runs concurrently under the read lock, skips
-/// shell confirmation prompts in Default mode, and stays cross-platform.
-const DEFAULT_TOOLS: &[&str] = &[
-    "read", "grep", "find", "ls", SHELL_TOOL, "edit", "write", "subagent",
+/// The tools full-capability modes (`default`, `auto`, `ask`) declare when
+/// `bash` is the host shell (Unix, or Windows with Git Bash).
+const DEFAULT_TOOLS_BASH: &[&str] = &[
+    "read", "grep", "find", "ls", "bash", "edit", "write", "subagent",
+];
+
+/// The tools full-capability modes declare on Windows when Git Bash is absent
+/// and the session falls back to PowerShell (`pwsh` -> `powershell` -> `cmd`).
+const DEFAULT_TOOLS_POWERSHELL: &[&str] = &[
+    "read",
+    "grep",
+    "find",
+    "ls",
+    "powershell",
+    "edit",
+    "write",
+    "subagent",
 ];
 
 /// The tools Plan mode declares: it only looks.
@@ -126,7 +136,13 @@ const PLAN_TOOLS: &[&str] = &["read", "grep", "find", "ls", "subagent"];
 /// tool to call.
 pub fn default_tool_names(mode: Mode) -> &'static [&'static str] {
     match mode {
-        Mode::Default | Mode::Auto | Mode::Ask => DEFAULT_TOOLS,
+        Mode::Default | Mode::Auto | Mode::Ask => {
+            if default_shell_tool() == "bash" {
+                DEFAULT_TOOLS_BASH
+            } else {
+                DEFAULT_TOOLS_POWERSHELL
+            }
+        }
         Mode::Plan => PLAN_TOOLS,
     }
 }
@@ -170,14 +186,14 @@ mod tests {
             assert!(tools.contains(&"grep"));
             assert!(tools.contains(&"find"));
             assert!(tools.contains(&"ls"));
-            assert!(tools.contains(&SHELL_TOOL));
+            assert!(tools.contains(&default_shell_tool()));
             assert!(tools.contains(&"edit"));
             assert!(tools.contains(&"write"));
         }
 
         let plan = default_tool_names(Mode::Plan);
         assert_eq!(plan, ["read", "grep", "find", "ls", "subagent"]);
-        assert!(!plan.contains(&SHELL_TOOL));
+        assert!(!plan.contains(&default_shell_tool()));
         assert!(!plan.contains(&"write"));
     }
 

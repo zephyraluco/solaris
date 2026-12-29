@@ -260,11 +260,11 @@ mod tests {
 
         // The shell is declared in default mode and withdrawn in plan mode.
         assert!(
-            default.contains(&format!("`{}`:", solaris_tools::SHELL_TOOL)),
+            default.contains(&format!("`{}`:", solaris_tools::default_shell_tool())),
             "{default}"
         );
         assert!(
-            !plan.contains(&format!("`{}`:", solaris_tools::SHELL_TOOL)),
+            !plan.contains(&format!("`{}`:", solaris_tools::default_shell_tool())),
             "a withdrawn tool is not described: {plan}"
         );
         assert!(plan.contains("`grep`:"), "plan mode's tools are: {plan}");

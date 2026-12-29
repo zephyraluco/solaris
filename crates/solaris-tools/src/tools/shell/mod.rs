@@ -24,7 +24,7 @@ use crate::truncate::{Limits, format_size, tail};
 
 mod platform;
 
-pub use platform::{ShellConfig, ShellOptions, resolve_bash_path};
+pub use platform::{ShellConfig, ShellOptions, detect_git_bash, has_git_bash, resolve_bash_path};
 
 use platform::{flags_for_program, prepare_command, should_try_next_candidate};
 
@@ -643,10 +643,10 @@ mod tests {
     }
 
     fn platform_shell(runner: Arc<dyn ShellRunner>) -> ShellTool {
-        if cfg!(windows) {
-            ShellTool::powershell(runner)
-        } else {
+        if crate::default_shell_tool() == "bash" {
             ShellTool::bash(runner)
+        } else {
+            ShellTool::powershell(runner)
         }
     }
 
@@ -864,10 +864,10 @@ mod tests {
     async fn shell_preserves_unicode_working_directory_and_utf8_output() {
         let dir = test_dir("shell workspace 中文");
         std::fs::write(dir.join("probe 中文.txt"), "中文 marker").unwrap();
-        let command = if cfg!(windows) {
-            "Get-Content -Encoding UTF8 -Raw 'probe 中文.txt'"
-        } else {
+        let command = if crate::default_shell_tool() == "bash" {
             "cat 'probe 中文.txt'; cat <<'EOF'\nhere document marker\nEOF"
+        } else {
+            "Get-Content -Encoding UTF8 -Raw 'probe 中文.txt'"
         };
         let output = platform_shell(Arc::new(LocalShell::default()))
             .run(json!({ "command": command }), &context(&dir))
@@ -879,15 +879,15 @@ mod tests {
     #[tokio::test]
     async fn command_prefix_runs_before_user_commands() {
         let dir = test_dir("shell-prefix");
-        let (prefix, command) = if cfg!(windows) {
-            (
-                "$env:SOLARIS_PREFIX_TEST = 'prefix-ok'",
-                "Write-Output $env:SOLARIS_PREFIX_TEST",
-            )
-        } else {
+        let (prefix, command) = if crate::default_shell_tool() == "bash" {
             (
                 "SOLARIS_PREFIX_TEST=prefix-ok",
                 "printf '%s' \"$SOLARIS_PREFIX_TEST\"",
+            )
+        } else {
+            (
+                "$env:SOLARIS_PREFIX_TEST = 'prefix-ok'",
+                "Write-Output $env:SOLARIS_PREFIX_TEST",
             )
         };
         let runner = Arc::new(LocalShell::with_options(ShellOptions {
@@ -923,13 +923,19 @@ mod tests {
 
     #[cfg(windows)]
     #[tokio::test]
-    async fn cmd_shell_runs_commands_and_reports_exit_codes() {
-        let dir = test_dir("shell-cmd");
-        let output = ShellTool::cmd(Arc::new(LocalShell::default()))
+    async fn powershell_and_cmd_remain_usable_as_windows_fallbacks() {
+        let dir = test_dir("shell-win-fallbacks");
+        let ps = ShellTool::powershell(Arc::new(LocalShell::default()))
+            .run(json!({ "command": "Write-Output 'ps-ok'" }), &context(&dir))
+            .await;
+        assert!(!ps.is_error, "{}", ps.text);
+        assert!(ps.text.contains("ps-ok"), "{}", ps.text);
+
+        let cmd = ShellTool::cmd(Arc::new(LocalShell::default()))
             .run(json!({ "command": "echo cmd-ok" }), &context(&dir))
             .await;
-        assert!(!output.is_error, "{}", output.text);
-        assert!(output.text.contains("cmd-ok"), "{}", output.text);
+        assert!(!cmd.is_error, "{}", cmd.text);
+        assert!(cmd.text.contains("cmd-ok"), "{}", cmd.text);
 
         let outcome = LocalShell::default()
             .run(
@@ -1021,10 +1027,10 @@ mod tests {
         // redirect inside the comment, and what the shell itself said about the
         // command would be lost with it.
         let dir = test_dir("shell-stderr");
-        let command = if cfg!(windows) {
-            "Write-Output hello; [Console]::Error.WriteLine('boom') # why"
-        } else {
+        let command = if crate::default_shell_tool() == "bash" {
             "echo hello; echo boom 1>&2 # why"
+        } else {
+            "Write-Output hello; [Console]::Error.WriteLine('boom') # why"
         };
         let output = platform_shell(Arc::new(LocalShell::default()))
             .run(json!({ "command": command }), &context(&dir))

@@ -35,10 +35,10 @@ pub use diff::{Edit, EditError};
 pub use file_state::ReadFileState;
 pub use mutation_queue::FileMutationQueue;
 pub use process::kill_tree;
-pub use registry::{BUILTIN_TOOLS, SHELL_TOOL, ToolRegistry, ToolSelection};
+pub use registry::{BUILTIN_TOOLS, ToolRegistry, ToolSelection, default_shell_tool};
 pub use runner::{CommandOutput, CommandRunner, LocalRunner};
 pub use tool::{Cancel, ExecutionMode, Tool, ToolContext, ToolOutput, optional_string_arg};
-pub use tools::shell::ShellOptions;
+pub use tools::shell::{ShellOptions, detect_git_bash, has_git_bash};
 pub use truncate::{
     DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, Limits, Removed, Truncation, format_size,
 };
