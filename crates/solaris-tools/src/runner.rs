@@ -1,10 +1,9 @@
 //! Running the external programs the search tools lean on.
 //!
-//! `grep` and `find` are thin wrappers over ripgrep and fd rather than
-//! reimplementations: those programs already know how to respect `.gitignore`,
-//! skip binaries and walk a tree quickly, and a second implementation would
-//! drift from them. What this module adds is the seam a test can stand in — the
-//! suite drives a canned runner, so it needs neither program installed nor a
+//! `grep` and `find` are thin wrappers over standard `grep` and `find` (resolved
+//! from Git for Windows's `usr/bin` on Windows so `System32\find.exe` is never
+//! invoked by mistake). What this module adds is the seam a test can stand in —
+//! the suite drives a canned runner, so it needs neither program installed nor a
 //! real directory tree.
 
 use std::path::Path;
@@ -82,7 +81,12 @@ async fn run_local(
     cancel: &Cancel,
 ) -> Result<CommandOutput, String> {
     const CAP: usize = 2 * 1024 * 1024;
-    let mut command = Command::new(program);
+    let executable = if matches!(program, "grep" | "find") {
+        crate::tools::shell::resolve_gnu_tool(program)?
+    } else {
+        std::path::PathBuf::from(program)
+    };
+    let mut command = Command::new(&executable);
     command
         .args(args)
         .current_dir(cwd)
@@ -314,11 +318,11 @@ pub(crate) mod tests {
     fn a_failure_prefers_the_programs_own_wording() {
         let output = CommandOutput {
             stdout: String::new(),
-            stderr: "  rg: regex parse error  \n".to_string(),
+            stderr: "  grep: regex parse error  \n".to_string(),
             code: Some(2),
             truncated: false,
         };
-        assert_eq!(output.failure_message(), "rg: regex parse error");
+        assert_eq!(output.failure_message(), "grep: regex parse error");
         assert!(!output.succeeded());
 
         let silent = CommandOutput {

@@ -24,6 +24,7 @@ use crate::truncate::{Limits, format_size, tail};
 
 mod platform;
 
+pub(crate) use platform::resolve_gnu_tool;
 pub use platform::{ShellConfig, ShellOptions, detect_git_bash, has_git_bash, resolve_bash_path};
 
 use platform::{flags_for_program, prepare_command, should_try_next_candidate};

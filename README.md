@@ -55,7 +55,7 @@ The interface is complete, and a connected provider really is called. Connect a 
 
 - **Rust 1.97.1 or newer** — the workspace uses the 2024 edition.
 - A terminal that can render 24-bit colour (Windows Terminal, iTerm2, Alacritty, Kitty, …).
-- [ripgrep](https://github.com/BurntSushi/ripgrep) and [fd](https://github.com/sharkdp/fd), for the `grep` and `find` tools. Everything else works without them.
+- Standard `grep` and `find`, for the `grep` and `find` tools (pre-installed on Linux/macOS; on Windows, automatically resolved from Git for Windows's `usr/bin` or `PATH`). Everything else works without them.
 
 ## Build from source
 
@@ -73,8 +73,8 @@ cargo build --release
 ## Shell environment
 
 - **Linux/macOS**: uses system `bash` and native POSIX paths.
-- **Windows**: defaults to PowerShell (`pwsh` → `powershell` → `cmd /C`) with `-NoLogo -NoProfile -NonInteractive` and UTF-8 output encoding, native Windows paths, and the system `PATH`. No bundled runtime is required.
-  - To switch to Git Bash on Windows, pass `--tools +bash,-powershell` (auto-detects Git for Windows or `bash.exe` on `PATH`); to use Command Prompt explicitly, pass `--tools +cmd,-powershell`.
+- **Windows**: prefers Git Bash (`bash`) when a Git for Windows environment is detected (`git.exe` on `PATH`, standard install roots, or non-WSL `bash.exe` on `PATH`), and falls back to PowerShell (`pwsh` → `powershell` → `cmd /C`) with `-NoLogo -NoProfile -NonInteractive` and UTF-8 output encoding when Git is absent.
+  - To switch shells explicitly on Windows, pass `--tools +powershell,-bash` or `--tools +cmd,-bash` (or `+bash,-powershell` when Git Bash was not auto-detected).
   - You can override the shell binary with `shell_path` in `settings.json` (or `SOLARIS_SHELL_PATH`) and prepend setup commands via `shell_command_prefix` in `settings.json`.
 
 ## Run
@@ -186,7 +186,7 @@ solaris --exclude-tools 'bash'
 
 Entries are tool names or patterns where `*` matches any run of characters. A list made only of `+name` and `-name` entries adjusts the mode's default set instead of replacing it, which is how one tool is added without naming the rest. `--print-config` shows what the mode you start in resolves to.
 
-`grep` and `find` shell out to [ripgrep](https://github.com/BurntSushi/ripgrep) and [fd](https://github.com/sharkdp/fd) rather than reimplementing them — they already respect `.gitignore` and walk a tree quickly, and a second implementation would drift. Install both, or leave them out with `--tools`; missing, they report what to install instead of failing the turn.
+`grep` and `find` shell out directly to standard `grep` and `find` (skipping `.git` directories) rather than requiring third-party search binaries — on Windows they automatically locate GNU `grep.exe` and `find.exe` from Git for Windows's `usr/bin` (avoiding `System32\find.exe`). If unavailable, they report a clear message instead of failing the turn, or can be excluded with `--tools`.
 
 Every result goes back to the model, failures included: a file that is not there, a command that exited non-zero and a call the model got wrong are all things it can react to, not the end of the turn. Output is cut to keep a turn affordable — the first 2000 lines or 50KB for a read, the last for a command, since that is where a failure prints — and a command whose output was cut has the whole of it written to a file whose path is reported, so the model can read it back in pieces.
 

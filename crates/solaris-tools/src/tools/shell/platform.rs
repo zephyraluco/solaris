@@ -114,6 +114,109 @@ pub fn has_git_bash() -> bool {
     detect_git_bash().is_some()
 }
 
+/// Resolve a GNU/POSIX utility (such as `grep` or `find`) for [`crate::LocalRunner`].
+///
+/// On Windows, `C:\Windows\System32\find.exe` is the unrelated DOS `FIND`
+/// utility, and Git for Windows keeps GNU `grep.exe` / `find.exe` under
+/// `<git_root>\usr\bin` (which is usually not on `PATH`). This checks
+/// `<git_root>\usr\bin\<name>.exe` first, then `PATH` excluding `System32` /
+/// `SysWOW64`. On Unix it returns `name` directly for `PATH` resolution.
+pub(crate) fn resolve_gnu_tool(name: &str) -> Result<PathBuf, String> {
+    #[cfg(windows)]
+    {
+        let path_dirs: Vec<PathBuf> = std::env::var_os("PATH")
+            .map(|val| std::env::split_paths(&val).collect())
+            .unwrap_or_default();
+        let mut system_roots = Vec::new();
+        for env_var in ["SystemRoot", "WINDIR"] {
+            if let Some(root) = std::env::var_os(env_var) {
+                system_roots.push(PathBuf::from(root));
+            }
+        }
+        resolve_gnu_tool_in(
+            name,
+            detect_git_bash().as_deref(),
+            &path_dirs,
+            &system_roots,
+        )
+        .ok_or_else(|| {
+            format!(
+                "GNU `{name}` was not found — install Git for Windows or add GNU `{name}` to PATH"
+            )
+        })
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(PathBuf::from(name))
+    }
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(super) fn resolve_gnu_tool_in(
+    name: &str,
+    git_bash: Option<&Path>,
+    path_dirs: &[PathBuf],
+    system_roots: &[PathBuf],
+) -> Option<PathBuf> {
+    let exe_name = format!("{name}.exe");
+
+    // 1. Prefer `<git_root>\usr\bin\<name>.exe` (or sibling of `bash.exe`).
+    if let Some(bash) = git_bash {
+        let mut candidates = Vec::new();
+        if let Some(bash_dir) = bash.parent() {
+            candidates.push(bash_dir.join(&exe_name));
+            if let Some(git_root) = bash_dir.parent() {
+                candidates.push(git_root.join("usr").join("bin").join(&exe_name));
+                candidates.push(git_root.join("bin").join(&exe_name));
+                if let Some(grandparent) = git_root.parent() {
+                    candidates.push(grandparent.join("usr").join("bin").join(&exe_name));
+                }
+            }
+        }
+        for candidate in candidates {
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+
+    // 2. Fall back to `PATH`, excluding Windows system directories where
+    //    `System32\find.exe` shadows GNU `find`.
+    for dir in path_dirs {
+        let candidate = dir.join(&exe_name);
+        if candidate.is_file() && !is_windows_system_dir(dir, system_roots) {
+            return Some(candidate);
+        }
+    }
+
+    None
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn is_windows_system_dir(dir: &Path, system_roots: &[PathBuf]) -> bool {
+    let dir_lower = dir
+        .to_string_lossy()
+        .replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_lowercase();
+    for root in system_roots {
+        let root_lower = root
+            .to_string_lossy()
+            .replace('/', "\\")
+            .trim_end_matches('\\')
+            .to_lowercase();
+        if root_lower.is_empty() {
+            continue;
+        }
+        if dir_lower == format!("{root_lower}\\system32")
+            || dir_lower == format!("{root_lower}\\syswow64")
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// Pure, testable Git Bash discovery:
 /// 1. Locate `git.exe` on `path_dirs` and derive `<git_root>/bin/bash.exe` or
 ///    `<git_root>/usr/bin/bash.exe` (handles custom install drives, Scoop,
@@ -359,5 +462,71 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let found = detect_git_bash_in(&[dir.path().to_path_buf()], &[dir.path().join("Git")], &[]);
         assert_eq!(found, None);
+    }
+
+    #[test]
+    fn resolves_gnu_tools_from_git_usr_bin_before_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let git_root = dir.path().join("Git");
+        std::fs::create_dir_all(git_root.join("bin")).unwrap();
+        std::fs::create_dir_all(git_root.join("usr").join("bin")).unwrap();
+        let git_bash = git_root.join("bin").join("bash.exe");
+        let expected_grep = git_root.join("usr").join("bin").join("grep.exe");
+        let expected_find = git_root.join("usr").join("bin").join("find.exe");
+        std::fs::write(&git_bash, b"").unwrap();
+        std::fs::write(&expected_grep, b"").unwrap();
+        std::fs::write(&expected_find, b"").unwrap();
+
+        let other_bin = dir.path().join("other");
+        std::fs::create_dir_all(&other_bin).unwrap();
+        std::fs::write(other_bin.join("grep.exe"), b"").unwrap();
+        std::fs::write(other_bin.join("find.exe"), b"").unwrap();
+
+        assert_eq!(
+            resolve_gnu_tool_in(
+                "grep",
+                Some(&git_bash),
+                std::slice::from_ref(&other_bin),
+                &[],
+            ),
+            Some(expected_grep)
+        );
+        assert_eq!(
+            resolve_gnu_tool_in("find", Some(&git_bash), &[other_bin], &[]),
+            Some(expected_find)
+        );
+    }
+
+    #[test]
+    fn ignores_windows_system_find_and_falls_back_to_user_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let windows_dir = dir.path().join("Windows");
+        let sys32 = windows_dir.join("System32");
+        let syswow64 = windows_dir.join("SysWOW64");
+        let custom_gnu = dir.path().join("gnuwin").join("bin");
+        std::fs::create_dir_all(&sys32).unwrap();
+        std::fs::create_dir_all(&syswow64).unwrap();
+        std::fs::create_dir_all(&custom_gnu).unwrap();
+        std::fs::write(sys32.join("find.exe"), b"").unwrap();
+        std::fs::write(syswow64.join("find.exe"), b"").unwrap();
+
+        // Only Windows system find.exe exists -> must return None.
+        assert_eq!(
+            resolve_gnu_tool_in(
+                "find",
+                None,
+                &[sys32.clone(), syswow64.clone()],
+                std::slice::from_ref(&windows_dir),
+            ),
+            None
+        );
+
+        // Non-system GNU find.exe on PATH is accepted even after System32.
+        let expected_find = custom_gnu.join("find.exe");
+        std::fs::write(&expected_find, b"").unwrap();
+        assert_eq!(
+            resolve_gnu_tool_in("find", None, &[sys32, syswow64, custom_gnu], &[windows_dir],),
+            Some(expected_find)
+        );
     }
 }

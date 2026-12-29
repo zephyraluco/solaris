@@ -13,7 +13,7 @@ use crate::truncate::Limits;
 /// Most matches one search returns.
 const DEFAULT_LIMIT: usize = 100;
 
-/// Searches file contents with ripgrep.
+/// Searches file contents with `grep`.
 #[derive(Clone)]
 pub struct GrepTool {
     runner: Arc<dyn CommandRunner>,
@@ -22,7 +22,7 @@ pub struct GrepTool {
 }
 
 impl GrepTool {
-    /// A searcher that shells out to `rg`.
+    /// A searcher that shells out to `grep`.
     pub fn new(runner: Arc<dyn CommandRunner>) -> Self {
         Self {
             runner,
@@ -46,9 +46,10 @@ impl Tool for GrepTool {
     }
 
     fn description(&self) -> &str {
-        "Search file contents with ripgrep and return matching lines as `path:line: text`. Files \
-         ignored by .gitignore are skipped. Use `glob` to narrow the files searched, and `literal` \
-         when the pattern contains regex characters that should be matched as they are."
+        "Search file contents with `grep` and return matching lines as `path:line:text`. Binary \
+         files and `.git` directories are skipped. Use `glob` to filter file names (e.g. '*.rs'), \
+         and `literal` when the pattern contains regex characters that should be matched as plain \
+         text."
     }
 
     fn guideline(&self) -> Option<&'static str> {
@@ -64,7 +65,7 @@ impl Tool for GrepTool {
             "properties": {
                 "pattern": {
                     "type": "string",
-                    "description": "Regular expression to search for, or literal text with `literal`",
+                    "description": "Extended regular expression to search for, or literal text with `literal`",
                 },
                 "path": {
                     "type": "string",
@@ -72,7 +73,7 @@ impl Tool for GrepTool {
                 },
                 "glob": {
                     "type": "string",
-                    "description": "Only search files matching this glob, e.g. '*.rs' or 'src/**'",
+                    "description": "Only search files matching this filename glob, e.g. '*.rs'",
                 },
                 "ignoreCase": {
                     "type": "boolean",
@@ -109,7 +110,7 @@ impl Tool for GrepTool {
             Err(error) => return error,
         };
 
-        let (matches, capped) = parse_ripgrep(&output.stdout, limit);
+        let (matches, capped) = parse_grep_output(&output.stdout, limit);
         if matches.is_empty() {
             if output.truncated {
                 return ToolOutput::ok(
@@ -128,41 +129,69 @@ impl Tool for GrepTool {
     }
 }
 
-/// Turn ripgrep's JSON events into `path:line: text` lines.
-///
-/// Only `match` events count towards `limit`; context lines ride along with the
-/// match they belong to. The flag says whether the limit cut the search short.
-fn parse_ripgrep(stdout: &str, limit: usize) -> (Vec<String>, bool) {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GrepLineKind {
+    Match,
+    Context,
+}
+
+/// Classify a `grep -rnH` line (`path:NUM:text` vs `path-NUM-text`), ignoring a
+/// leading Windows drive letter (`C:`) and choosing the earliest valid numeric
+/// delimiter so colons/hyphens inside the matched line text cannot mislead it.
+fn classify_grep_line(line: &str) -> Option<GrepLineKind> {
+    let bytes = line.as_bytes();
+    let start = if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        2
+    } else {
+        0
+    };
+
+    let mut i = start;
+    while i < bytes.len() {
+        let delim = bytes[i];
+        if (delim == b':' || delim == b'-') && i > start {
+            let mut j = i + 1;
+            while j < bytes.len() && bytes[j].is_ascii_digit() {
+                j += 1;
+            }
+            if j > i + 1 && j < bytes.len() && bytes[j] == delim {
+                return Some(if delim == b':' {
+                    GrepLineKind::Match
+                } else {
+                    GrepLineKind::Context
+                });
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Parse `grep -rnHI` stdout into output lines, counting only match lines
+/// against `limit` while keeping context lines intact.
+fn parse_grep_output(stdout: &str, limit: usize) -> (Vec<String>, bool) {
     let mut lines = Vec::new();
     let mut matches = 0usize;
 
-    for line in stdout.lines() {
-        let Ok(event) = serde_json::from_str::<Value>(line) else {
+    for raw in stdout.lines() {
+        let line = raw.trim_end_matches('\r');
+        if line.is_empty() || line == "--" {
             continue;
-        };
-        let separator = match event["type"].as_str() {
-            Some("match") => {
+        }
+        let cleaned = line.strip_prefix("./").unwrap_or(line);
+        match classify_grep_line(cleaned) {
+            Some(GrepLineKind::Match) => {
                 if matches >= limit {
                     return (lines, true);
                 }
                 matches += 1;
-                ':'
+                lines.push(cleaned.to_string());
             }
-            Some("context") => '-',
-            // `begin`, `end` and `summary` carry no line of their own.
-            _ => continue,
-        };
-
-        let data = &event["data"];
-        let Some(path) = data["path"]["text"].as_str() else {
-            continue;
-        };
-        let number = data["line_number"].as_u64().unwrap_or(0);
-        let text = data["lines"]["text"]
-            .as_str()
-            .unwrap_or_default()
-            .trim_end_matches(&['\r', '\n'][..]);
-        lines.push(format!("{path}{separator}{number}{separator}{text}"));
+            Some(GrepLineKind::Context) => {
+                lines.push(cleaned.to_string());
+            }
+            None => continue,
+        }
     }
 
     (lines, false)
@@ -173,7 +202,7 @@ mod tests {
     use super::*;
     use crate::runner::CommandOutput;
     use crate::runner::tests::StubRunner;
-    use crate::tools::search::ripgrep_args;
+    use crate::tools::search::grep_cmd_args;
     use crate::tools::test_dir;
     use std::path::Path;
 
@@ -181,7 +210,6 @@ mod tests {
         GrepTool::new(Arc::new(StubRunner(output)))
     }
 
-    /// A ripgrep that succeeded, with `stdout`.
     fn ok(stdout: String) -> CommandOutput {
         CommandOutput {
             stdout,
@@ -194,37 +222,26 @@ mod tests {
         ToolContext::new(dir, dir)
     }
 
-    fn match_event(path: &str, line: u64, text: &str) -> String {
-        json!({
-            "type": "match",
-            "data": {
-                "path": { "text": path },
-                "line_number": line,
-                "lines": { "text": format!("{text}\n") },
-            },
-        })
-        .to_string()
-    }
-
     #[test]
-    fn the_invocation_is_what_ripgrep_expects() {
-        let args = ripgrep_args("fn main", "src", Some("*.rs"), true, true, 2);
+    fn the_invocation_is_what_grep_expects() {
+        let args = grep_cmd_args("fn main", "src", Some("**/*.rs"), true, true, 2);
         assert_eq!(
             args,
             vec![
-                "--json",
-                "--line-number",
+                "-r",
+                "-n",
+                "-H",
+                "-I",
                 "--color=never",
-                "--hidden",
-                "--no-require-git",
-                "--glob=!.git",
-                "--ignore-case",
-                "--fixed-strings",
-                "--glob=*.rs",
-                "--context",
+                "--exclude-dir=.git",
+                "-F",
+                "-i",
+                "--include=*.rs",
+                "-C",
                 "2",
-                "--",
+                "-e",
                 "fn main",
+                "--",
                 "src",
             ]
         );
@@ -232,34 +249,26 @@ mod tests {
 
     #[test]
     fn a_pattern_that_looks_like_a_flag_is_still_a_pattern() {
-        let args = ripgrep_args("--version", ".", None, false, false, 0);
-        let separator = args.iter().position(|arg| arg == "--").expect("--");
-        assert_eq!(args[separator + 1], "--version");
+        let args = grep_cmd_args("--version", ".", None, false, false, 0);
+        let flag = args.iter().position(|arg| arg == "-e").expect("-e");
+        assert_eq!(args[flag + 1], "--version");
     }
 
     #[test]
-    fn matches_and_context_are_rendered_the_way_grep_does() {
-        let stdout = format!(
-            "{}\n{}\n{}\n",
-            match_event("src/a.rs", 3, "fn main() {"),
-            json!({
-                "type": "context",
-                "data": {
-                    "path": { "text": "src/a.rs" },
-                    "line_number": 4,
-                    "lines": { "text": "    body\n" },
-                },
-            }),
-            match_event("src/b.rs", 9, "fn main() {"),
-        );
-        let (lines, capped) = parse_ripgrep(&stdout, 10);
+    fn matches_and_context_are_rendered_and_windows_drives_are_handled() {
+        let stdout = "\
+./src/a.rs:3:fn main() {\n\
+./src/a.rs-4-    body:80:ok\n\
+--\n\
+C:\\repo\\my-file.rs:9:fn main() {\n";
+        let (lines, capped) = parse_grep_output(stdout, 10);
 
         assert_eq!(
             lines,
             vec![
                 "src/a.rs:3:fn main() {",
-                "src/a.rs-4-    body",
-                "src/b.rs:9:fn main() {",
+                "src/a.rs-4-    body:80:ok",
+                "C:\\repo\\my-file.rs:9:fn main() {",
             ]
         );
         assert!(!capped);
@@ -268,31 +277,19 @@ mod tests {
     #[test]
     fn the_limit_counts_matches_and_reports_that_it_cut() {
         let stdout = (1..=5)
-            .map(|line| match_event("a.rs", line, "hit"))
+            .map(|line| format!("a.rs:{line}:hit"))
             .collect::<Vec<_>>()
             .join("\n");
-        let (lines, capped) = parse_ripgrep(&stdout, 2);
+        let (lines, capped) = parse_grep_output(&stdout, 2);
 
         assert_eq!(lines.len(), 2);
         assert!(capped);
     }
 
-    #[test]
-    fn noise_ripgrep_writes_is_skipped() {
-        let stdout = format!(
-            "{}\nnot json\n{}\n",
-            json!({ "type": "begin", "data": { "path": { "text": "a.rs" } } }),
-            json!({ "type": "summary", "data": { "stats": {} } }),
-        );
-        let (lines, capped) = parse_ripgrep(&stdout, 10);
-        assert!(lines.is_empty());
-        assert!(!capped);
-    }
-
     #[tokio::test]
     async fn a_match_comes_back_as_a_line() {
         let dir = test_dir("grep-match");
-        let output = ok(match_event("src/a.rs", 3, "fn main() {"));
+        let output = ok("src/a.rs:3:fn main() {\n".to_string());
 
         let result = tool(output)
             .run(json!({ "pattern": "fn main" }), &context(&dir))
@@ -319,10 +316,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_bad_pattern_is_reported_with_ripgreps_own_wording() {
+    async fn a_bad_pattern_is_reported_with_greps_own_wording() {
         let dir = test_dir("grep-bad");
         let output = CommandOutput {
-            stderr: "regex parse error".to_string(),
+            stderr: "grep: Unmatched ( or \\(".to_string(),
             code: Some(2),
             ..Default::default()
         };
@@ -332,11 +329,11 @@ mod tests {
             .await;
 
         assert!(result.is_error);
-        assert!(result.text.contains("regex parse error"), "{}", result.text);
+        assert!(result.text.contains("Unmatched"), "{}", result.text);
     }
 
     #[tokio::test]
-    async fn a_missing_ripgrep_explains_how_to_get_it() {
+    async fn a_missing_grep_explains_how_to_get_it() {
         struct Missing;
         #[async_trait]
         impl CommandRunner for Missing {
@@ -352,7 +349,7 @@ mod tests {
             }
         }
 
-        let dir = test_dir("grep-missing-rg");
+        let dir = test_dir("grep-missing");
         let result = GrepTool::new(Arc::new(Missing))
             .run(json!({ "pattern": "x" }), &context(&dir))
             .await;
@@ -362,7 +359,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn searching_somewhere_that_is_not_there_is_refused_before_running_rg() {
+    async fn searching_somewhere_that_is_not_there_is_refused_before_running_grep() {
         let dir = test_dir("grep-missing-path");
         let result = tool(CommandOutput::default())
             .run(json!({ "pattern": "x", "path": "nope" }), &context(&dir))
@@ -377,5 +374,34 @@ mod tests {
         let tool = tool(CommandOutput::default());
         assert_eq!(tool.name(), "grep");
         assert_eq!(tool.parameters()["required"][0], "pattern");
+    }
+
+    #[tokio::test]
+    async fn live_grep_searches_files_and_skips_git_dir() {
+        if cfg!(windows) && !crate::has_git_bash() {
+            return;
+        }
+        let dir = test_dir("grep-live");
+        std::fs::create_dir_all(dir.join(".git")).unwrap();
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join(".git").join("config"), "needle_token\n").unwrap();
+        std::fs::write(dir.join("src").join("lib.rs"), "pub fn needle_token() {}\n").unwrap();
+        std::fs::write(dir.join("src").join("note.txt"), "needle_token\n").unwrap();
+
+        let result = GrepTool::new(Arc::new(crate::LocalRunner))
+            .run(
+                json!({ "pattern": "needle_token", "glob": "*.rs" }),
+                &context(&dir),
+            )
+            .await;
+
+        assert!(!result.is_error, "{}", result.text);
+        assert!(
+            result.text.contains("src/lib.rs:1:pub fn needle_token()"),
+            "{}",
+            result.text
+        );
+        assert!(!result.text.contains(".git"), "{}", result.text);
+        assert!(!result.text.contains("note.txt"), "{}", result.text);
     }
 }

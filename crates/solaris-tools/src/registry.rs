@@ -71,8 +71,8 @@ impl ToolRegistry {
         )
     }
 
-    /// A registry that reaches ripgrep, fd and the shell through `commands` and
-    /// `shell`.
+    /// A registry that reaches `grep`, `find` and the shell through `commands`
+    /// and `shell`.
     ///
     /// The seam a test stands in: the suite runs the whole tool set without
     /// either search program installed and without spawning a shell.

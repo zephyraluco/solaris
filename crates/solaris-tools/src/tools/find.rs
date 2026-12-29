@@ -13,7 +13,7 @@ use crate::truncate::Limits;
 /// Most paths one search returns.
 const DEFAULT_LIMIT: usize = 1000;
 
-/// Finds paths with fd.
+/// Finds paths with `find`.
 #[derive(Clone)]
 pub struct FindTool {
     runner: Arc<dyn CommandRunner>,
@@ -22,7 +22,7 @@ pub struct FindTool {
 }
 
 impl FindTool {
-    /// A finder that shells out to `fd`.
+    /// A finder that shells out to `find`.
     pub fn new(runner: Arc<dyn CommandRunner>) -> Self {
         Self {
             runner,
@@ -46,8 +46,8 @@ impl Tool for FindTool {
     }
 
     fn description(&self) -> &str {
-        "Find files and directories by glob pattern, returning paths. Files ignored by .gitignore \
-         are skipped, and dotfiles are included. Use `grep` to search what is inside files."
+        "Find files and directories by glob pattern using `find`, returning paths. `.git` \
+         directories are skipped. Use `grep` to search what is inside files."
     }
 
     fn guideline(&self) -> Option<&'static str> {
@@ -96,7 +96,8 @@ impl Tool for FindTool {
             .stdout
             .lines()
             .map(str::trim)
-            .filter(|line| !line.is_empty())
+            .map(|line| line.strip_prefix("./").unwrap_or(line))
+            .filter(|line| !line.is_empty() && *line != ".")
             .collect();
         paths.sort_by_cached_key(|path| path.to_lowercase());
 
@@ -125,7 +126,7 @@ mod tests {
     use super::*;
     use crate::runner::CommandOutput;
     use crate::runner::tests::StubRunner;
-    use crate::tools::search::fd_args;
+    use crate::tools::search::find_args;
     use crate::tools::test_dir;
     use std::path::Path;
 
@@ -143,41 +144,40 @@ mod tests {
     }
 
     #[test]
-    fn a_plain_glob_says_nothing_about_paths() {
+    fn a_plain_glob_uses_name_and_prunes_git() {
         assert_eq!(
-            fd_args("*.rs", "."),
+            find_args("*.rs", "."),
             vec![
-                "--color=never",
-                "--hidden",
-                "--exclude",
-                ".git",
-                "--no-require-git",
-                "--glob",
-                "--",
-                "*.rs",
-                ".",
+                ".", "(", "-name", ".git", "-prune", ")", "-o", "(", "-name", "*.rs", "-print", ")"
             ]
         );
     }
 
     #[test]
-    fn a_flag_like_pattern_is_separated_by_double_dash() {
-        let args = fd_args("--exec=echo", ".");
-        let separator = args.iter().position(|arg| arg == "--").expect("--");
-        assert_eq!(args[separator + 1], "--exec=echo");
-        assert_eq!(args[separator + 2], ".");
+    fn a_flag_like_path_is_prefixed_safely() {
+        let args = find_args("*.rs", "-weird");
+        assert_eq!(args[0], "./-weird");
     }
 
     #[test]
     fn a_glob_with_a_separator_matches_whole_paths() {
-        let args = fd_args("src/**/*.rs", ".");
-        assert!(args.contains(&"--full-path".to_string()));
+        let args = find_args("src/**/*.rs", ".");
+        assert!(args.contains(&"-path".to_string()), "{args:?}");
+        assert!(args.contains(&"src/*.rs".to_string()), "{args:?}");
+        assert!(args.contains(&"*/src/*.rs".to_string()), "{args:?}");
+    }
+
+    #[test]
+    fn leading_double_star_reduces_to_name_match() {
+        let args = find_args("**/*.test.ts", ".");
+        assert!(args.contains(&"-name".to_string()), "{args:?}");
+        assert!(args.contains(&"*.test.ts".to_string()), "{args:?}");
     }
 
     #[tokio::test]
-    async fn paths_come_back_sorted() {
+    async fn paths_come_back_sorted_without_leading_dot_slash() {
         let dir = test_dir("find-sorted");
-        let result = tool(&["src/b.rs", "src/a.rs", "Cargo.toml"])
+        let result = tool(&["./src/b.rs", "./src/a.rs", "./Cargo.toml", "."])
             .run(json!({ "pattern": "*.rs" }), &context(&dir))
             .await;
 
@@ -209,10 +209,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_failure_is_reported_with_fds_own_wording() {
+    async fn a_failure_is_reported_with_finds_own_wording() {
         let dir = test_dir("find-failure");
         let tool = FindTool::new(Arc::new(StubRunner(CommandOutput {
-            stderr: "invalid glob".to_string(),
+            stderr: "find: invalid predicate".to_string(),
             code: Some(1),
             ..Default::default()
         })));
@@ -220,11 +220,11 @@ mod tests {
         let result = tool.run(json!({ "pattern": "[" }), &context(&dir)).await;
 
         assert!(result.is_error);
-        assert!(result.text.contains("invalid glob"), "{}", result.text);
+        assert!(result.text.contains("invalid predicate"), "{}", result.text);
     }
 
     #[tokio::test]
-    async fn searching_somewhere_that_is_not_there_is_refused_before_running_fd() {
+    async fn searching_somewhere_that_is_not_there_is_refused_before_running_find() {
         let dir = test_dir("find-missing-path");
         let result = tool(&[])
             .run(json!({ "pattern": "*", "path": "nope" }), &context(&dir))
@@ -239,5 +239,26 @@ mod tests {
         let tool = tool(&[]);
         assert_eq!(tool.name(), "find");
         assert_eq!(tool.parameters()["required"][0], "pattern");
+    }
+
+    #[tokio::test]
+    async fn live_find_locates_files_and_skips_git_dir() {
+        if cfg!(windows) && !crate::has_git_bash() {
+            return;
+        }
+        let dir = test_dir("find-live");
+        std::fs::create_dir_all(dir.join(".git")).unwrap();
+        std::fs::create_dir_all(dir.join("src").join("nested")).unwrap();
+        std::fs::write(dir.join(".git").join("ignored.rs"), "").unwrap();
+        std::fs::write(dir.join("src").join("main.rs"), "").unwrap();
+        std::fs::write(dir.join("src").join("nested").join("mod.rs"), "").unwrap();
+        std::fs::write(dir.join("README.md"), "").unwrap();
+
+        let result = FindTool::new(Arc::new(crate::LocalRunner))
+            .run(json!({ "pattern": "src/**/*.rs" }), &context(&dir))
+            .await;
+
+        assert!(!result.is_error, "{}", result.text);
+        assert_eq!(result.text, "src/main.rs\nsrc/nested/mod.rs");
     }
 }

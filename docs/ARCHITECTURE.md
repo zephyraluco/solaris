@@ -206,13 +206,13 @@ Jobs 控制运行和取消。并发槽位只覆盖实际模型请求及普通工
 
 ## 8. 工具与执行环境
 
-内置文件工具（`read`、`write`、`edit`、`ls`）直接使用 Rust 原生文件系统 API 与原子替换，搜索工具（`grep`、`find`）调用宿主 `PATH` 中的 `rg` 和 `fd`，Shell 工具按宿主平台使用原生命令行环境：
+内置文件工具（`read`、`write`、`edit`、`ls`）直接使用 Rust 原生文件系统 API 与原子替换，搜索工具（`grep`、`find`）直接调用标准 `grep` 和 `find`（Windows 上自动优先解析 Git for Windows `usr/bin` 中的 GNU `grep.exe` / `find.exe` 并跳过 `System32\find.exe`），Shell 工具按宿主平台使用原生命令行环境：
 
 - **Linux/macOS**：`bash` 工具使用系统 `bash -c`，采用原生 POSIX 路径与系统 `PATH`。
-- **Windows**：默认使用 `powershell` 工具，按顺序尝试 `pwsh`（PowerShell 7）→ `powershell`（Windows PowerShell）→ `cmd /C`，使用 `-NoLogo -NoProfile -NonInteractive -Command` 并统一 UTF-8 输出编码；也可通过 `--tools +bash,-powershell` 切换到宿主机 Git Bash（自动探测 `%ProgramFiles%\Git\bin\bash.exe`、`%ProgramFiles(x86)%\Git\bin\bash.exe` 及 `PATH`）或 `--tools +cmd,-powershell` 显式使用 `cmd.exe`。平台探测与命令准备逻辑封装在 `tools/shell/platform.rs`，支持通过 `settings.json` 中的 `shell_path`（或环境变量 `SOLARIS_SHELL_PATH`）与 `shell_command_prefix` 自定义壳路径与命令前缀。
+- **Windows**：优先检测本机 Git 环境（`PATH` 中的 `git.exe`、常见 Git for Windows 安装路径及非 WSL `bash.exe`），存在时默认使用 Git Bash（`bash`）；未检测到时自动退化为 `powershell` 工具，按顺序尝试 `pwsh`（PowerShell 7）→ `powershell`（Windows PowerShell）→ `cmd /C`，使用 `-NoLogo -NoProfile -NonInteractive -Command` 并统一 UTF-8 输出编码；也可通过 `--tools` 显式切换 `bash`、`powershell` 或 `cmd`。平台探测、GNU 工具定位与命令准备逻辑封装在 `tools/shell/platform.rs`，支持通过 `settings.json` 中的 `shell_path`（或环境变量 `SOLARIS_SHELL_PATH`）与 `shell_command_prefix` 自定义壳路径与命令前缀。
 - **进程**：每次调用建立子进程并捕获 stdout/stderr，不依赖持久交互式终端；取消与超时通过事件驱动通知按平台清理进程树（Unix 进程组，Windows `taskkill /T /F`）；Shell 输出清洗对常见干净 UTF-8/ASCII 路径采用零分配借用快速路径。
 - **文件变更与读状态防护**：通过 `ReadFileState`（`file_state.rs`）记录已读文件状态，在 `write`/`edit` 前校验读前置条件与外部并发修改，并经 `FileMutationQueue` 串行化写入；落盘时在同一目录写临时文件后原子替换，保留哈希及 diff 供审阅和 TUI `/undo` 撤销。原子替换与变更撤销不代表跨工具的业务级事务回滚。
-- **搜索与输出**：`grep`、`find` 分别调用 `rg`、`fd`；输出按工具策略截断，并通过附件路径保留需要的完整输出。
+- **搜索与输出**：`grep`、`find` 分别直接调用 `grep`、`find`（自动排除 `.git`）；输出按工具策略截断，并通过附件路径保留需要的完整输出。
 
 ## 9. MCP 与展示
 
