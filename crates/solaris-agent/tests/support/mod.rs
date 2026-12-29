@@ -2,7 +2,7 @@
 
 mod fixture;
 pub use fixture::client;
-use futures::StreamExt;
+
 use rig_core::message::Message;
 use solaris_agent::ToolSpec;
 pub mod messages;
@@ -54,37 +54,6 @@ pub fn parameters(id: &str, output_tokens: u32) -> solaris_backend::ModelParamet
     .with_max_output_tokens(output_tokens);
     spec.input.image = true;
     solaris_backend::ModelParameters::new(spec, Some(output_tokens), true)
-}
-
-pub async fn run_turn(
-    session: &solaris_agent::SessionRuntime,
-    text: &str,
-    mode: solaris_agent::Mode,
-) -> solaris_agent::AgentEventStream {
-    Box::pin(
-        session
-            .execute(solaris_agent::RuntimeCommand::Prompt {
-                text: text.into(),
-                mode,
-            })
-            .await
-            .unwrap()
-            .map(|event| event.event),
-    )
-}
-
-pub async fn compact(session: &solaris_agent::SessionRuntime) -> Option<usize> {
-    let mut stream = session
-        .execute(solaris_agent::RuntimeCommand::Compact)
-        .await
-        .unwrap();
-    let mut compacted = None;
-    while let Some(event) = stream.next().await {
-        if let solaris_agent::AgentEvent::Compacted { dropped } = event.event {
-            compacted = Some(dropped);
-        }
-    }
-    compacted
 }
 
 use solaris_agent::{AgentEvent, AgentEventStream, BackendError, ModelConnector};

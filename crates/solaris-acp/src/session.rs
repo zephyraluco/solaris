@@ -4,9 +4,10 @@ use agent_client_protocol::v1::schema::*;
 use agent_client_protocol::{Error, v1::ConnectionTo};
 use futures::StreamExt;
 use solaris_agent::{
-    AgentEvent, Approval, ApprovalRequest, ChildBackendFactory, Mode, Runtime, RuntimeCommand,
-    SessionAllowRule, SessionApprover, SessionRecord, SessionRuntime,
+    AgentEvent, Approval, ApprovalRequest, ChildBackendFactory, Mode, SessionAllowRule,
+    SessionApprover, SessionRecord,
 };
+use solaris_runtime::{Runtime, RuntimeCommand, SessionRuntime};
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
@@ -384,7 +385,7 @@ fn replay(
 pub(super) async fn start_prompt(
     session: &Session,
     request: PromptRequest,
-) -> Result<solaris_agent::RuntimeEventStream, Error> {
+) -> Result<solaris_runtime::RuntimeEventStream, Error> {
     let mut text = Vec::new();
     let mut images = Vec::new();
     for part in request.prompt {
@@ -421,7 +422,7 @@ pub(super) async fn finish_prompt(
     session: &Session,
     id: &SessionId,
     connection: &ClientConnection,
-    mut events: solaris_agent::RuntimeEventStream,
+    mut events: solaris_runtime::RuntimeEventStream,
 ) -> Result<PromptResponse, Error> {
     let mut terminal = None;
     let mut truncated = false;

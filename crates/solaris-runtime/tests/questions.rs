@@ -2,6 +2,7 @@
 use futures::StreamExt;
 use serde_json::{Value, json};
 use solaris_agent::*;
+use solaris_runtime::{RuntimeCommand, RuntimeEventStream, RuntimeSnapshot, SessionRuntime};
 use std::sync::{
     Arc,
     atomic::{AtomicUsize, Ordering},

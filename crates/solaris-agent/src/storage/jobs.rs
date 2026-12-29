@@ -37,7 +37,7 @@ impl SessionStore {
 impl SessionStore {
     pub(crate) fn save_input(
         &self,
-        input: &crate::runtime::jobs::QueuedInput,
+        input: &crate::session::jobs::QueuedInput,
     ) -> Result<(), StoreError> {
         self.lock()?.execute(
             "INSERT INTO inputs(id,owner,data) VALUES(?1,?2,?3)",
@@ -48,7 +48,7 @@ impl SessionStore {
     pub(crate) fn load_inputs(
         &self,
         owner: &str,
-    ) -> Result<Vec<crate::runtime::jobs::QueuedInput>, StoreError> {
+    ) -> Result<Vec<crate::session::jobs::QueuedInput>, StoreError> {
         let connection = self.lock()?;
         let mut query = connection
             .prepare("SELECT data FROM inputs WHERE owner=?1 AND delivered=0 ORDER BY rowid")?;

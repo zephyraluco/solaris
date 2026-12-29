@@ -5,7 +5,8 @@ use std::sync::Arc;
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::schema::*;
 use agent_client_protocol::{Agent as AcpAgent, Stdio};
-use solaris_agent::{Runtime, RuntimeCommand};
+
+use solaris_runtime::{Runtime, RuntimeCommand};
 use tokio::sync::Mutex;
 
 use super::SessionFactory;

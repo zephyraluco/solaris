@@ -15,9 +15,8 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::Line;
-use solaris_agent::{
-    QuestionAnswer, QuestionRequest, QuestionResponse, RuntimeCommand, SessionRuntime,
-};
+use solaris_agent::{QuestionAnswer, QuestionRequest, QuestionResponse};
+use solaris_runtime::{RuntimeCommand, SessionRuntime};
 use solaris_tui::component::{Component, KeyResult, MouseResult};
 use solaris_tui::theme::Theme;
 use solaris_tui::util::{digit_count, rect_contains};
@@ -670,7 +669,7 @@ mod tests {
     ) -> (
         QuestionPanel,
         tokio::sync::mpsc::UnboundedReceiver<DialogMessage>,
-        solaris_agent::RuntimeEventStream,
+        solaris_runtime::RuntimeEventStream,
     ) {
         let options = AgentOptions {
             questions: Some(Questions::default()),

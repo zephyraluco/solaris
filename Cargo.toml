@@ -8,6 +8,7 @@ members = [
 	"crates/solaris-backend",
 	"crates/solaris-tools",
 	"crates/solaris-agent",
+	"crates/solaris-runtime",
 	"crates/solaris-tui",
 	"crates/solaris",
 ]
@@ -27,6 +28,7 @@ solaris-provider = { path = "crates/solaris-provider", version = "0.1.0" }
 solaris-backend = { path = "crates/solaris-backend", version = "0.1.0" }
 solaris-tools = { path = "crates/solaris-tools", version = "0.1.0" }
 solaris-agent = { path = "crates/solaris-agent", version = "0.1.0" }
+solaris-runtime = { path = "crates/solaris-runtime", version = "0.1.0" }
 solaris-tui = { path = "crates/solaris-tui", version = "0.1.0" }
 
 # External crates

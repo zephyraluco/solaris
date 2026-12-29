@@ -338,7 +338,7 @@ impl SessionJournal {
         Ok(())
     }
 
-    pub(crate) fn event_sequence(&self) -> Result<u64, StoreError> {
+    pub fn event_sequence(&self) -> Result<u64, StoreError> {
         Ok(self.store.lock()?.query_row(
             "SELECT event_sequence FROM sessions WHERE id=?1",
             [&self.id],
@@ -349,7 +349,7 @@ impl SessionJournal {
     pub(crate) fn publish_event(&self, event: &AgentEvent) -> Result<u64, StoreError> {
         self.publish_runtime_event(None, event, None, None)
     }
-    pub(crate) fn publish_runtime_event(
+    pub fn publish_runtime_event(
         &self,
         task_id: Option<u64>,
         event: &AgentEvent,
@@ -401,7 +401,7 @@ impl SessionJournal {
         tx.commit()?;
         Ok((records, sequence))
     }
-    pub(crate) fn events_after(&self, after: u64) -> Result<Vec<crate::RuntimeEvent>, StoreError> {
+    pub fn events_after(&self, after: u64) -> Result<Vec<crate::RuntimeEvent>, StoreError> {
         let connection = self.store.lock()?;
         let mut query=connection.prepare("SELECT data FROM records WHERE session_id=?1 AND json_extract(data,'$.type')='runtime_event' AND json_extract(data,'$.envelope.sequence')>?2 ORDER BY json_extract(data,'$.envelope.sequence') LIMIT 1024")?;
         query

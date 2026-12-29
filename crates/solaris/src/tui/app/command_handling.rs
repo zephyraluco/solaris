@@ -9,7 +9,7 @@ impl App {
     pub(super) fn cancel_turn(&mut self) {
         // Cancellation is an execution command, independent of view subscriptions.
         self.sessions
-            .dispatch(solaris_agent::RuntimeCommand::Cancel);
+            .dispatch(solaris_runtime::RuntimeCommand::Cancel);
         if let Some(turn) = self.session.active_turn_mut() {
             turn.complete = true;
             self.session.status = None;
@@ -115,14 +115,14 @@ impl App {
     /// folded it in — that is when the turn's record gets the note, so a
     /// message that arrives just too late to be read by this turn is recorded
     /// against the turn that does read it rather than the one it was typed into.
-    pub(super) fn runtime_command(&self, command: solaris_agent::RuntimeCommand) {
+    pub(super) fn runtime_command(&self, command: solaris_runtime::RuntimeCommand) {
         self.sessions.dispatch(command);
     }
 
     pub(super) fn steer(&mut self, text: String) {
         match self.sessions.agent.expand_input(&text) {
             Ok(prepared) if !prepared.trim().is_empty() => self
-                .runtime_command(solaris_agent::RuntimeCommand::PreparedSteer { text: prepared }),
+                .runtime_command(solaris_runtime::RuntimeCommand::PreparedSteer { text: prepared }),
             Ok(_) => return,
             Err(error) => {
                 self.notifications.error(error.to_string());
@@ -223,7 +223,7 @@ impl App {
                     .iter()
                     .any(|id| id == command.args.trim())
                 {
-                    self.runtime_command(solaris_agent::RuntimeCommand::CancelTask {
+                    self.runtime_command(solaris_runtime::RuntimeCommand::CancelTask {
                         id: command.args.trim().into(),
                     });
                     self.notifications.info("stopping child task");

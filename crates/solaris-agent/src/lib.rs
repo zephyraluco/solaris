@@ -1,10 +1,6 @@
-//! Session runtime and policy over the official Rig executor and memory.
-//!
-//! [`SessionRuntime`] serializes commands and publishes sequenced events and
-//! snapshots. [`Agent`] constructs the execution state supplied to that runtime;
-//! model connections and tools are injected by the application. Provider selection
-//! and authentication never enter this crate. SDK message history has one owner:
-//! native memory. Product events and request settlements live in the journal.
+//! Agent execution, policy and journal storage for Solaris.
+//! The application injects model connections, tools and child session execution.
+//! The solaris-runtime crate owns command dispatch and event subscriptions.
 
 pub use storage::billing::{UsageKind, UsageTotals};
 
@@ -17,11 +13,11 @@ pub use policy::approver::{
     AlwaysApprove, Approval, ApprovalRequest, Approver, ChannelApprover, DenyAll, FnApprover,
     SessionAllowRule, SessionApprover,
 };
-pub use runtime::agent::{Agent, AgentOptions};
-pub use runtime::connection::ConnectionConfig;
-pub use runtime::input::{InputError, expand_input};
-pub use runtime::mode::{Mode, default_tool_names};
-pub use runtime::queue::Queue;
+pub use session::agent::{Agent, AgentOptions};
+pub use session::connection::ConnectionConfig;
+pub use session::input::{InputError, expand_input};
+pub use session::mode::{Mode, default_tool_names};
+pub use session::queue::Queue;
 pub use tasks::{SUBAGENT_TOOL, agent_tool_registry, agent_tool_registry_with_shell};
 
 // The conversation: what a turn is written in and what it streams back.
@@ -70,16 +66,14 @@ impl Default for ExecutionSettings {
     }
 }
 
-pub use runtime::jobs::{JobInfo, JobResult, JobStatus, Jobs, StopReason};
-pub use runtime::{
-    DispatchReceipt, ModeContexts, Runtime, RuntimeCommand, RuntimeEvent, RuntimeEventStream,
-    RuntimeSnapshot, RuntimeSubscription, SessionRuntime, TurnCompletion,
-};
+pub use session::event::{RuntimeEvent, TurnCompletion};
+pub use session::jobs::{JobInfo, JobResult, JobStatus, Jobs, StopReason};
+pub use session::services::{ChildSession, ChildSessionFactory};
 
 pub type ChildBackendFactory =
     std::sync::Arc<dyn Fn(&str) -> Result<ConnectionConfig, String> + Send + Sync>;
 
-pub use runtime::event::AgentEvent;
+pub use session::event::AgentEvent;
 pub type AgentEventStream = std::pin::Pin<Box<dyn futures::Stream<Item = AgentEvent> + Send>>;
 #[cfg(any(test, feature = "test-utils"))]
 extern crate self as solaris_agent;
@@ -87,7 +81,7 @@ extern crate self as solaris_agent;
 mod context;
 mod execution;
 mod policy;
-mod runtime;
+mod session;
 mod storage;
 mod tasks;
 

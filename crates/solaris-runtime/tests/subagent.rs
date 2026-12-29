@@ -188,8 +188,8 @@ fn agent(
     model: Arc<Model>,
     options: AgentOptions,
     runs: &Arc<AtomicUsize>,
-) -> solaris_agent::SessionRuntime {
-    solaris_agent::SessionRuntime::new(build_agent(model, options, runs))
+) -> solaris_runtime::SessionRuntime {
+    solaris_runtime::SessionRuntime::new(build_agent(model, options, runs))
 }
 
 fn build_agent(model: Arc<Model>, options: AgentOptions, runs: &Arc<AtomicUsize>) -> Agent {
@@ -220,7 +220,7 @@ fn build_agent(model: Arc<Model>, options: AgentOptions, runs: &Arc<AtomicUsize>
     )
 }
 
-async fn run(agent: &solaris_agent::SessionRuntime, mode: Mode) -> Vec<AgentEvent> {
+async fn run(agent: &solaris_runtime::SessionRuntime, mode: Mode) -> Vec<AgentEvent> {
     tokio::time::timeout(Duration::from_secs(3), async {
         test_support::run_turn(agent, "ROOT_PRIVATE_CONTEXT", mode)
             .await
@@ -257,7 +257,7 @@ async fn child_has_independent_context_and_only_returns_its_final_report() {
         },
         ..Default::default()
     };
-    let agent = solaris_agent::SessionRuntime::new(
+    let agent = solaris_runtime::SessionRuntime::new(
         build_agent(Arc::clone(&model), AgentOptions::default(), &runs).with_resources(resources),
     );
     let events = run(&agent, Mode::Default).await;
@@ -671,7 +671,7 @@ async fn child_sessions_persist_and_explicit_model_overrides_use_the_factory() {
             instructions: Some("Child model instructions resolved by the caller".into()),
         })
     });
-    let parent = solaris_agent::SessionRuntime::new(
+    let parent = solaris_runtime::SessionRuntime::new(
         build_agent(Arc::clone(&model), options, &Arc::new(AtomicUsize::new(0)))
             .with_child_backend(child_factory),
     );
@@ -737,7 +737,7 @@ async fn blank_child_model_does_not_invoke_the_override_factory() {
     let options = AgentOptions::default();
     let child_factory: solaris_agent::ChildBackendFactory =
         Arc::new(|_| panic!("blank override must inherit parent backend"));
-    let parent = solaris_agent::SessionRuntime::new(
+    let parent = solaris_runtime::SessionRuntime::new(
         build_agent(Arc::new(model), options, &Arc::new(AtomicUsize::new(0)))
             .with_child_backend(child_factory),
     );
@@ -762,7 +762,7 @@ async fn child_model_override_is_trimmed_before_resolving_the_backend() {
             instructions: None,
         })
     });
-    let parent = solaris_agent::SessionRuntime::new(
+    let parent = solaris_runtime::SessionRuntime::new(
         build_agent(model, options, &Arc::new(AtomicUsize::new(0)))
             .with_child_backend(child_factory),
     );
@@ -782,7 +782,7 @@ async fn invalid_child_model_is_rejected_before_resolving_or_running_a_child() {
         let options = AgentOptions::default();
         let child_factory: solaris_agent::ChildBackendFactory =
             Arc::new(|_| panic!("invalid model must not reach the factory"));
-        let parent = solaris_agent::SessionRuntime::new(
+        let parent = solaris_runtime::SessionRuntime::new(
             build_agent(Arc::clone(&model), options, &Arc::new(AtomicUsize::new(0)))
                 .with_child_backend(child_factory),
         );
@@ -802,7 +802,7 @@ async fn an_explicit_child_model_failure_is_reported_without_falling_back() {
     let options = AgentOptions::default();
     let child_factory: solaris_agent::ChildBackendFactory =
         Arc::new(|_| Err("requested child model is unavailable".into()));
-    let parent = solaris_agent::SessionRuntime::new(
+    let parent = solaris_runtime::SessionRuntime::new(
         build_agent(Arc::clone(&model), options, &Arc::new(AtomicUsize::new(0)))
             .with_child_backend(child_factory),
     );
@@ -831,9 +831,9 @@ async fn subagent_does_not_inherit_parent_stop_hooks() {
     let model = Arc::new(Model::new("explore"));
     let options = AgentOptions::in_directory(dir.path());
     let agent = build_agent(Arc::clone(&model), options, &Arc::new(AtomicUsize::new(0)));
-    let parent = solaris_agent::SessionRuntime::new(agent);
+    let parent = solaris_runtime::SessionRuntime::new(agent);
     parent
-        .dispatch(solaris_agent::RuntimeCommand::ReplaceResources {
+        .dispatch(solaris_runtime::RuntimeCommand::ReplaceResources {
             resources: solaris_agent::ResourceSnapshot {
                 hooks: solaris_agent::LifecycleHooks {
                     stop: vec![solaris_agent::HookRule {
@@ -874,7 +874,7 @@ async fn parent_and_child_subagent_share_turn_budget_limit() {
     let model = Arc::new(Model::new("explore"));
     let mut options = AgentOptions::default();
     options.execution.max_budget_usd = Some(0.40);
-    let parent = solaris_agent::SessionRuntime::new(build_agent(
+    let parent = solaris_runtime::SessionRuntime::new(build_agent(
         Arc::clone(&model),
         options,
         &Arc::new(AtomicUsize::new(0)),
@@ -896,7 +896,6 @@ async fn parent_and_child_subagent_share_turn_budget_limit() {
 #[path = "support/mod.rs"]
 mod test_support;
 
-#[path = "support/memory.rs"]
-mod memory;
+use solaris_agent::test_support::memory;
 
 use test_support::messages::MessageFixture;

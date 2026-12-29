@@ -22,8 +22,8 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
 use crate::context::compaction::Compaction;
 use crate::policy::approver::{Approval, Approver};
-use crate::runtime::agent::AgentOptions;
-use crate::runtime::queue::Queue;
+use crate::session::agent::AgentOptions;
+use crate::session::queue::Queue;
 use crate::storage::memory::Conversation;
 
 use crate::tasks::{SUBAGENT_TOOL, SubagentRunner};
@@ -43,13 +43,13 @@ pub(crate) type ValidatorCache = Arc<
 pub(crate) struct TurnInput {
     pub outcome: Arc<std::sync::Mutex<Option<crate::StopReason>>>,
     pub owner: String,
-    pub lease: Option<crate::runtime::TurnLease>,
+    pub lease: Option<crate::session::TurnLease>,
     /// The backend the credentials resolved to.
     pub inner: Arc<dyn ModelConnector>,
     /// The tools this turn may declare and run.
     pub tools: Vec<Arc<dyn Tool>>,
     pub options: AgentOptions,
-    pub services: crate::runtime::services::SessionServices,
+    pub services: crate::session::services::SessionServices,
     /// Stops the turn in flight.
     pub cancel: Cancel,
     /// Messages that correct the turn, read before each round.
@@ -932,7 +932,7 @@ mod tests {
     use serde_json::{Value, json};
 
     use crate::policy::approver::{Approval, DenyAll};
-    use crate::runtime::mode::Mode;
+    use crate::session::mode::Mode;
     use solaris_backend::{BackendError, Usage};
     use solaris_tools::{ExecutionMode, Tool, ToolContext, ToolOutput};
 
@@ -1161,7 +1161,7 @@ mod tests {
                 inner: self.inner,
                 tools: self.tools,
                 options: self.options,
-                services: crate::runtime::services::SessionServices::default(),
+                services: crate::session::services::SessionServices::default(),
                 cancel: self.cancel,
                 steering: self.steering,
                 follow_up: self.follow_up,
@@ -1655,7 +1655,7 @@ mod tests {
             inner: Arc::new(Endless),
             tools: vec![tool.clone()],
             options: AgentOptions::default(),
-            services: crate::runtime::services::SessionServices::default(),
+            services: crate::session::services::SessionServices::default(),
             cancel: Cancel::new(),
             steering: Queue::new(),
             follow_up: Queue::new(),

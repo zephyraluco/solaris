@@ -73,7 +73,7 @@ struct Entry {
     cancel: Cancel,
     abort: Option<tokio::task::AbortHandle>,
     child: Option<Arc<Agent>>,
-    child_runtime: Option<crate::SessionRuntime>,
+    child_runtime: Option<Arc<dyn crate::ChildSession>>,
     totals: Arc<Mutex<UsageTotals>>,
     journal: Option<Arc<SessionJournal>>,
     delivered: bool,
@@ -159,10 +159,12 @@ impl Jobs {
                 .map_err(|_| "job stopped without a result")?;
         }
     }
-    pub(crate) fn subscribe(&self) -> watch::Receiver<u64> {
+    /// Observe changes to jobs and queued input.
+    pub fn subscribe(&self) -> watch::Receiver<u64> {
         self.0.changed.subscribe()
     }
-    pub(crate) fn progress_for(&self, owner: &str) -> tokio::sync::broadcast::Receiver<AgentEvent> {
+    /// Subscribe to progress for a single parent session.
+    pub fn progress_for(&self, owner: &str) -> tokio::sync::broadcast::Receiver<AgentEvent> {
         let mut channels = self.0.progress.lock().unwrap_or_else(|p| p.into_inner());
         channels.retain(|key, tx| key == owner || tx.receiver_count() > 0);
         channels
@@ -286,7 +288,7 @@ impl Jobs {
             .get(id)
             .and_then(|entry| entry.child.clone())
     }
-    pub(crate) fn child_runtime(&self, id: &str) -> Option<crate::SessionRuntime> {
+    fn child_runtime(&self, id: &str) -> Option<Arc<dyn crate::ChildSession>> {
         self.0
             .entries
             .lock()
@@ -360,35 +362,40 @@ impl Jobs {
         }
         Ok(())
     }
-    pub(crate) fn register_child(&self, id: &str, child: &Arc<Agent>) -> Result<(), StoreError> {
+    pub(crate) fn register_child(
+        &self,
+        id: &str,
+        child: &Arc<Agent>,
+        open: crate::ChildSessionFactory,
+    ) -> Result<Arc<dyn crate::ChildSession>, StoreError> {
         let runtime = self
             .child_runtime(id)
-            .unwrap_or_else(|| crate::SessionRuntime::for_job(child.clone()));
+            .unwrap_or_else(|| open(child.clone()));
         let update = {
             let mut entries = self.0.entries.lock().unwrap_or_else(|p| p.into_inner());
             entries.get_mut(id).map(|entry| {
                 entry.child = Some(child.clone());
-                entry.child_runtime = Some(runtime);
+                entry.child_runtime = Some(runtime.clone());
                 let mut info = entry.state.borrow().clone();
                 info.target_session_id = Some(child.session_id());
                 (entry.journal.clone(), info)
             })
         };
-        if let Some((journal, info)) = update {
-            if let Some(journal) = journal {
-                journal.store().save_job(&info, false)?;
-            }
-            if let Some(entry) = self
-                .0
-                .entries
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .get_mut(id)
-            {
-                entry.state.send_replace(info);
-            }
+        let (journal, info) =
+            update.ok_or_else(|| StoreError::Invalid("child job no longer registered".into()))?;
+        if let Some(journal) = journal {
+            journal.store().save_job(&info, false)?;
         }
-        Ok(())
+        if let Some(entry) = self
+            .0
+            .entries
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get_mut(id)
+        {
+            entry.state.send_replace(info);
+        }
+        Ok(runtime)
     }
     pub(crate) fn continue_running(
         &self,

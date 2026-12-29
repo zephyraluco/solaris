@@ -4,12 +4,17 @@
 
 ## 1. 模块与依赖
 
-Cargo workspace 包含九个 crate，使用 Rust edition 2024，在根 `Cargo.toml` 统一声明 `rust-version = "1.97.1"` 与共享外部依赖（`rig-*`、`reqwest`、`tempfile`、`sha2`、`base64` 等）。生产代码依赖方向如下；底层 crate（`solaris-backend`、`solaris-provider`）的测试同样自包含，不反向依赖上层 `solaris-agent`。
+Cargo workspace 包含十个 crate，使用 Rust edition 2024，在根 `Cargo.toml` 统一声明 `rust-version = "1.97.1"` 与共享外部依赖（`rig-*`、`reqwest`、`tempfile`、`sha2`、`base64` 等）。生产代码依赖方向如下；底层 crate（`solaris-backend`、`solaris-provider`）的测试同样自包含，不反向依赖上层 `solaris-agent`。
 
 ```mermaid
 graph TD
     app[solaris · 应用组装] --> agent[solaris-agent · 会话与策略]
     app --> acp[solaris-acp · ACP v1 服务]
+    app --> runtime[solaris-runtime · 会话运行时]
+    acp --> runtime
+    runtime --> agent
+    runtime --> backend
+    runtime --> types
     acp --> agent
     acp --> tools
     acp --> mcp
@@ -33,7 +38,8 @@ graph TD
 | `solaris-acp` | ACP v1 协议、会话管理、工作区隔离恢复、事件转发、审批与提问 | `lib.rs`、`server.rs`、`session.rs`、`input.rs`、`questions.rs` |
 | `solaris-provider` | 连接预设、用户端点、官方模型事实解析、凭据存储与刷新、远程模型列表 | `config.rs`、`selection.rs`、`credentials/`、`discovery.rs` |
 | `solaris-backend` | Rig 原生模型连接、协议选择、HTTP 策略与连接池复用、有限重试、请求用量转换 | `lib.rs`、`connection.rs`、`client.rs`、`request.rs`、`http.rs` |
-| `solaris-agent` | 会话入口、SDK 执行器集成、统一策略与生命周期钩子、护栏恢复、任务调度、压缩、子代理、持久化 | `runtime/`、`execution/`、`policy/`、`context/`、`tasks.rs`、`storage/` |
+| `solaris-runtime` | 会话注册和关闭、命令串行处理、快照、事件发布与回放 | `registry.rs`、`lib.rs`、`actor.rs`、`events.rs`、`subscription.rs` |
+| `solaris-agent` | Agent 构造、SDK 执行器集成、统一策略与生命周期钩子、护栏恢复、任务调度、压缩、子代理、持久化 | `session/`、`execution/`、`policy/`、`context/`、`tasks.rs`、`storage/` |
 | `solaris-tools` | 工具注册与选择、读状态防护、跨平台 Shell 执行环境、文件操作、搜索、输出截断与变更撤销 | `lib.rs`、`environment.rs`、`file_state.rs`、`runner.rs`、`changes.rs`、`tools/` |
 | `solaris-mcp` | MCP 并发连接、工具发现、资源与提示词操作、工具适配 | `lib.rs`、`config.rs`、`transport.rs`、`adapter.rs` |
 | `solaris-tui` | 增量文本选择文档、组件、布局、输入、浮层、主题、终端生命周期 | `lib.rs`、`document.rs`、`selection.rs`、`components/` |
@@ -92,7 +98,7 @@ sequenceDiagram
     participant SDK as Rig Agent
     participant Model as 模型连接
     participant Tool as 工具适配器
-    App->>Host: submit / execute(RuntimeCommand)
+    App->>Host: dispatch / execute(RuntimeCommand)
     Host->>Host: 准备提示词、工具与执行策略
     Host->>SDK: prompt / run_channel
     loop SDK 模型与工具循环
@@ -121,9 +127,11 @@ sequenceDiagram
 - **取消**：`Cancel` 基于 `AtomicBool` 与 `tokio::sync::Notify` 提供事件驱动的 `Cancel::cancelled()`（并支持父子令牌链传播），工具调度、Shell 子进程、MCP 请求、SDK 执行器与子代理收集循环均直接等待取消事件而无轮询定时器，并在丢弃执行器 Future 前留出 500 ms 优雅清理窗口让活跃子进程树完成回收；取消不回滚已经发生的文件或外部副作用。
 - **步数**：默认不限制请求次数或执行时长；可设置 `steps`，最后一步撤下全部工具并请求总结。父子独立计数；新用户输入开始新的执行阶段。委托深度单独控制，默认一层。
 
-`SessionRuntime` 的单一处理任务串行接收发送、取消、插话、排队、清空、压缩、资源替换和连接切换等命令。`submit()` 同步入队并返回接受回执，`execute()` 等待接受结果；调用方消费带元数据的事件流，或通过 `subscribe()` 订阅，通过 `snapshot()` 查询状态。运行时不再 Deref 为 Agent，也没有启动前的 `configure()` 命令分支。初始资源通过构造阶段注入；运行时命令统一入队，并在状态更新后回复接受回执。
+应用和 ACP 从 `solaris_runtime` 导入 `Runtime`、`SessionRuntime`、`RuntimeCommand` 和订阅类型。事件日志的 `RuntimeEvent` 与 `TurnCompletion` 由 `solaris-agent` 定义，运行时重新导出。运行时为根 Agent 注入 `ChildSessionFactory`，子代理通过 `ChildSession` 执行请求，复用同一套会话处理逻辑。
 
-应用使用 `dispatch()` 提交由 Runtime 持有生命周期的操作，回执返回接受时刻的快照和执行标识；订阅者退出不会隐式取消这些操作。`submit()/execute()` 保留按调用消费的便利事件流，丢弃它会取消对应执行，供 CLI 等调用方使用。TUI 不再创建消费并丢弃正常事件的任务；取消通过命令表达。资源和连接替换在繁忙期间排队，在空闲边界应用后才回复接受回执；界面在资源发布获确认后才更新技能和提示。关闭 Runtime 会拒绝新请求、唤醒订阅者并停止后续自动唤醒。
+`SessionRuntime` 的单一处理任务串行接收发送、取消、插话、排队、清空、压缩、资源替换和连接切换等命令。`dispatch()` 同步入队并返回接受回执，`execute()` 等待接受结果；调用方消费带元数据的事件流，或通过 `subscribe()` 订阅，通过 `snapshot()` 查询状态。运行时不再 Deref 为 Agent，也没有启动前的 `configure()` 命令分支。初始资源通过构造阶段注入；运行时命令统一入队，并在状态更新后回复接受回执。
+
+应用使用 `dispatch()` 提交由 Runtime 持有生命周期的操作，回执返回接受时刻的快照和执行标识；订阅者退出不会隐式取消这些操作。`execute()` 保留按调用消费的便利事件流，丢弃它会取消对应执行，供 CLI 等调用方使用。TUI 不再创建消费并丢弃正常事件的任务；取消通过命令表达。资源和连接替换在繁忙期间排队，在空闲边界应用后才回复接受回执；界面在资源发布获确认后才更新技能和提示。关闭 Runtime 会拒绝新请求、唤醒订阅者并停止后续自动唤醒。
 
 事件包含会话 ID、任务 ID 和会话级递增序号，序号在持久会话恢复后继续增长。快照包含模型、厂商、标签、能力、最近请求模式、四种模式（`Default`/`Plan`/`Auto`/`Ask`）的上下文估算、活动子任务和费用，并通过共享引用避免高频读取时的无谓克隆。界面每次更新读取同一份快照，运行时不再提供另一套逐字段状态 getter。应用侧 TUI、CLI 和 ACP 共用命令入口，模型发现直接使用 provider 服务。
 
@@ -133,7 +141,7 @@ agent 内部职责按目录组织：
 
 | 目录 | 职责 |
 | --- | --- |
-| `runtime/` | 会话构造、命令处理、事件、队列和状态投影 |
+| `session/` | Agent 构造、运行模式、任务队列、工具选择和执行服务 |
 | `execution/` | Rig hook/handler、固定请求快照、循环与预算护栏、截断续写、压缩协调（`compaction.rs`）、按需工具发现（`tool_search.rs`）、工具桥接和执行连接 |
 | `policy/` | 权限、审批、会话放行记忆（`SessionApprover`）、权限规则、声明式生命周期钩子（`hooks.rs`）与执行设置 |
 | `context/` | 提示词资源、技能、请求估算、只读上下文窗口剖析（`inspect.rs`）和压缩策略 |

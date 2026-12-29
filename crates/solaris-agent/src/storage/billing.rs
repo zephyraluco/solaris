@@ -67,7 +67,7 @@ pub enum UsageKind {
 mod tests {
     use super::*;
     use crate::execution::connection::ExecutionConnector;
-    use crate::runtime::services::SessionServices;
+    use crate::session::services::SessionServices;
     use crate::storage::memory::Conversation;
     use solaris_backend::ModelConnector;
     use std::sync::Arc;

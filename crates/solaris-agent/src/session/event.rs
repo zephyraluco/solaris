@@ -199,3 +199,31 @@ mod tests {
         assert!(AgentEvent::Error("boom".to_string()).is_terminal());
     }
 }
+
+/// Summary metadata recorded when a turn finishes.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct TurnCompletion {
+    /// Working duration of the turn in milliseconds.
+    pub duration_ms: u64,
+    /// Wall-clock completion timestamp in Unix epoch milliseconds.
+    pub completed_at_ms: u64,
+    /// Backend or provider display label used for the turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    /// Model identifier used for the turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+}
+
+/// Ordered product event. Sequence numbers belong to the session, not a client.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct RuntimeEvent {
+    pub session_id: String,
+    pub sequence: Option<u64>,
+    pub task_id: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completion: Option<TurnCompletion>,
+    pub event: AgentEvent,
+}

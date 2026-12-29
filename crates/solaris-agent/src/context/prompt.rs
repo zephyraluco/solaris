@@ -28,7 +28,7 @@ use solaris_tools::Tool;
 
 use crate::context::resources::PromptContext;
 use crate::context::skills::Skills;
-use crate::runtime::mode::Mode;
+use crate::session::mode::Mode;
 use std::path::Path;
 
 /// The tool a model opens a file with, which is the one a skill is read by.

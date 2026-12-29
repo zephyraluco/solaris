@@ -69,8 +69,8 @@ pub(crate) fn with_tools(
     execution: &solaris_agent::ExecutionSettings,
     factory: &BackendFactory,
     auth: &AuthStore,
-    runtime: &solaris_agent::Runtime,
-) -> Result<Arc<solaris_agent::SessionRuntime>, solaris_agent::StoreError> {
+    runtime: &solaris_runtime::Runtime,
+) -> Result<Arc<solaris_runtime::SessionRuntime>, solaris_agent::StoreError> {
     let mut options = AgentOptions::in_directory(cwd)
         .with_selection(selection.clone())
         .with_approver(approver);
